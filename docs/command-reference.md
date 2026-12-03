@@ -48,13 +48,13 @@ Klipper and Cartographer commands remain in their own documentation.
 | --- | --- |
 | `PRTOUCH_HOME [TRAVEL_SPEED=] [Z_HOP=] [PRINT_TEMP=]` | Runs a multi-sample PRTouch Z home; optional print temperature applies thermal compensation. |
 | `PRTOUCH_SCAN_CALIBRATE [MODEL=default]` | Uses PRTouch to establish nozzle Z=0 for the Cartographer scan model. |
-| `PRTOUCH_AXIS_TWIST_COMPENSATION [AXIS=X\|Y] [USE_TOUCH_BOUNDARIES=0\|1] [SAMPLE_COUNT=] [START=] [END=] [LINE=]` | Uses Cartographer scans and PRTouch contacts to calibrate axis twist. Run `SAVE_CONFIG`, then regenerate the bed mesh. |
+| `AXIS_TWIST_COMPENSATION_CALIBRATE PROBE=cartographer REFERENCE_PROBE=prtouch\|cartographer_touch` | Calibrates axis twist for Cartographer scans against PRTouch or Cartographer touch. Run `SAVE_CONFIG`, then regenerate the bed mesh. Replaces `PRTOUCH_AXIS_TWIST_COMPENSATION`. |
 | `PRTOUCH_SCRUB` | Homes if needed, detects the rear tab, and wipes the nozzle across it. |
 
-`PRTOUCH_HOME`, `PRTOUCH_SCAN_CALIBRATE` and `PRTOUCH_AXIS_TWIST_COMPENSATION`
-also accept `SAMPLES=`, `MAX_SAMPLES=`, `MAX_NOISY=`, `SAMPLE_RANGE=`,
-`PROBE_SPEED=`, `LIFT_SPEED=` and `SAMPLE_RETRACT_DIST=` to override the
-`[prtouch]` sampling settings for one run.
+`PRTOUCH_HOME` and `PRTOUCH_SCAN_CALIBRATE` also accept `SAMPLES=`,
+`MAX_SAMPLES=`, `MAX_NOISY=`, `SAMPLE_RANGE=`, `PROBE_SPEED=`, `LIFT_SPEED=`
+and `SAMPLE_RETRACT_DIST=` to override the `[prtouch]` sampling settings for
+one run.
 
 ## Motor control
 
