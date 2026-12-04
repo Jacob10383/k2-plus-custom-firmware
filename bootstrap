@@ -1191,6 +1191,10 @@ def _has_stepper_z1(folder: Path) -> bool:
     return any(header.strip() == "stepper_z1" for header in headers)
 
 
+# An update keeps the user's copy; stock only fills in a missing one.
+USER_CONFIG_FILES = ("overrides.cfg", "moonraker.conf")
+
+
 def update_k2_configs(src: Path) -> None:
     if not CONFIG_DIR.is_dir():
         raise SystemExit(f"config dir not found: {CONFIG_DIR}")
@@ -1253,7 +1257,7 @@ def _carry_over_configs(
         for item in backup.iterdir():
             if item.name == "overrides.cfg" and other_model:
                 continue
-            if item.name != "overrides.cfg" and item.name in stock_names:
+            if item.name not in USER_CONFIG_FILES and item.name in stock_names:
                 continue
             dest = CONFIG_DIR / item.name
             if dest.exists():
