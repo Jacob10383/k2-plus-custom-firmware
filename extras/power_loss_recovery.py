@@ -22,9 +22,12 @@ CHECKPOINT = "checkpoint"
 TOMBSTONE = "tombstone"
 EMERGENCY = "emergency"
 _RECORD_MAGIC = b"K2PLR"
-_STORE_OWNERS_LOCK = threading.Lock()
+_STORE_OWNERS_LOCK = threading.Condition()
 _STORE_OWNERS = set()
+# Seconds a new store waits for a restarted Klippy's old worker to finish
+_OWNER_WAIT = 10.0
 _STORE_POISONED = set()
+_UNSET = object()
 
 
 def _canonical(value):
@@ -132,6 +135,8 @@ class AtomicSnapshotStore:
         self._owns_directory = False
         if start_worker:
             with _STORE_OWNERS_LOCK:
+                _STORE_OWNERS_LOCK.wait_for(
+                    lambda: self.directory not in _STORE_OWNERS, _OWNER_WAIT)
                 if self.directory in _STORE_POISONED:
                     self._available = False
                     self._last_error = (
@@ -170,6 +175,7 @@ class AtomicSnapshotStore:
             return
         with _STORE_OWNERS_LOCK:
             _STORE_OWNERS.discard(self.directory)
+            _STORE_OWNERS_LOCK.notify_all()
         self._owns_directory = False
 
     def _poison_directory(self):
@@ -217,8 +223,7 @@ class AtomicSnapshotStore:
                          or not isinstance(exclude.get("objects"), list)))
                 or not isinstance(mesh, dict)
                 or type(mesh.get("active")) is not bool
-                or not isinstance(cfs, dict)
-                or type(cfs.get("parsed")) is not bool):
+                or not isinstance(cfs, dict)):
             raise ValueError("invalid context")
         cached = context, len(raw)
         self._contexts[context_id] = cached
@@ -418,6 +423,12 @@ class AtomicSnapshotStore:
             state = self._selected["file"]
             return state["path"], state["position"]
 
+    def is_available(self):
+        if self._available:
+            return True, None
+        with self._condition:
+            return self._available, self._last_error
+
     def status(self):
         with self._condition:
             record = self._selected_record
@@ -440,7 +451,7 @@ class AtomicSnapshotStore:
                     record and record["context_bytes"]) or 0),
                 "dynamic_bytes": (len(record["dynamic_bytes"])
                                   if record is not None else 0),
-                "checkpoint_age": (max(0.0, time.time() - captured_at)
+                "checkpoint_age": (int(max(0.0, time.time() - captured_at))
                                    if isinstance(captured_at, (int, float))
                                    else None),
                 "last_error": self._last_error,
@@ -804,8 +815,8 @@ class _VirtualSDGCodeProxy:
         except BaseException:
             self.failed = True
             raise
-        if (not self.failed and not self.disabled
-                and self.owner.candidate_due):
+        if (self.owner.candidate_due
+                and not self.failed and not self.disabled):
             try:
                 self.owner._after_sd_line(script)
             except Exception:
@@ -819,6 +830,9 @@ class _VirtualSDGCodeProxy:
 
 
 class PowerLossRecovery:
+    _tuning_tower = _UNSET
+    _exclude_object = _UNSET
+
     def __init__(self, config):
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -894,14 +908,19 @@ class PowerLossRecovery:
 
     def _handle_ready(self):
         try:
-            if not self.store.status()["available"]:
-                raise RuntimeError(self.store.status()["last_error"])
+            available, last_error = self.store.is_available()
+            if not available:
+                raise RuntimeError(last_error)
             self.v_sd = self.printer.lookup_object("virtual_sdcard")
             self.toolhead = self.printer.lookup_object("toolhead")
             self.motion_queuing = self.printer.lookup_object("motion_queuing")
             self.gcode_move = self.printer.lookup_object("gcode_move")
             self.print_stats = self.printer.lookup_object("print_stats")
             self.z_align = self.printer.lookup_object("z_align")
+            self._tuning_tower = self.printer.lookup_object(
+                "tuning_tower", None)
+            self._exclude_object = self.printer.lookup_object(
+                "exclude_object", None)
             self.motion_mcus = (
                 self.printer.lookup_object("mcu"),
                 self.printer.lookup_object("mcu nozzle_mcu"),
@@ -1223,9 +1242,9 @@ class PowerLossRecovery:
     def _promote(self, eventtime):
         if self.printer.is_shutdown():
             return
-        storage = self.store.status()
-        if not storage["available"]:
-            raise IOError(storage["last_error"] or "storage unavailable")
+        available, last_error = self.store.is_available()
+        if not available:
+            raise IOError(last_error or "storage unavailable")
         if self.session_file is not None and (
                 self._tuning_active() or self._exclude_active()):
             self._inhibit("unsupported move transform")
@@ -1317,11 +1336,18 @@ class PowerLossRecovery:
         return all(axis in axes for axis in "xyz")
 
     def _tuning_active(self):
-        obj = self.printer.lookup_object("tuning_tower", None)
+        obj = self._tuning_tower
+        if obj is _UNSET:
+            obj = self._tuning_tower = self.printer.lookup_object(
+                "tuning_tower", None)
         return obj is not None and obj.is_active()
 
     def _exclude(self):
-        return self.printer.lookup_object("exclude_object", None)
+        obj = self._exclude_object
+        if obj is _UNSET:
+            obj = self._exclude_object = self.printer.lookup_object(
+                "exclude_object", None)
+        return obj
 
     def _exclude_active(self):
         obj = self._exclude()
@@ -1351,12 +1377,8 @@ class PowerLossRecovery:
             return {
                 "dynamic": {"kind": "none",
                             "current_layer": self.print_stats.info_current_layer},
-                "static": {"parsed": False, "matrix": None,
-                           "temp_print": None,
-                           "temp_initial_layer": None,
-                           "total_layer": self.print_stats.info_total_layer},
-                "signature": (False, None, None, None,
-                              self.print_stats.info_total_layer),
+                "static": {"total_layer": self.print_stats.info_total_layer},
+                "signature": (self.print_stats.info_total_layer,),
             }
         if (box.operation_depth or box.runout_active
                 or box.change_engine.pending is not None):
@@ -1368,25 +1390,14 @@ class PowerLossRecovery:
             dynamic = {"kind": "external"}
         else:
             return None
-        engine = box.change_engine
-        epoch = self.print_stats.print_start_time
-        parsed = epoch is not None and engine.parsed_epoch == epoch
-        static = {
-            "parsed": parsed,
-            "matrix": engine.matrix if parsed else None,
-            "temp_print": engine.temp_print if parsed else None,
-            "temp_initial_layer": (
-                engine.temp_initial_layer if parsed else None),
-            "total_layer": self.print_stats.info_total_layer,
-        }
+        # The reload reads the file's purge volumes and temperatures.
+        static = {"total_layer": self.print_stats.info_total_layer}
         dynamic["current_layer"] = self.print_stats.info_current_layer
-        dynamic["tool_mapping"] = engine.mapping_checkpoint()
+        dynamic["tool_mapping"] = box.change_engine.mapping_checkpoint()
         return {
             "dynamic": dynamic,
             "static": static,
-            "signature": (
-                parsed, id(static["matrix"]), id(static["temp_print"]),
-                id(static["temp_initial_layer"]), static["total_layer"]),
+            "signature": (static["total_layer"],),
         }
 
     def _stage_box_state(self, token):
@@ -1394,27 +1405,18 @@ class PowerLossRecovery:
         if token["kind"] == "none":
             return
         state = token["change"]
-        if (state["parsed"] and state["matrix"] is not None
-                and not isinstance(state["matrix"], list)):
-            raise ValueError("invalid saved CFS matrix")
         engine = self.printer.lookup_object("box").change_engine
         engine.restore_print_mapping(token.get("tool_mapping"))
-        engine.matrix = copy.deepcopy(state["matrix"]) if state["parsed"] else None
-        engine.temp_print = copy.deepcopy(state["temp_print"])
-        engine.temp_initial_layer = copy.deepcopy(state["temp_initial_layer"])
-        engine.parsed_epoch = engine.prepared_epoch = None
+        engine.prepared_epoch = None
         self.print_stats.info_total_layer = state["total_layer"]
         self.print_stats.info_current_layer = state["current_layer"]
-        self.pending_box = state["parsed"]
+        self.pending_box = True
 
     def _bind_box_state(self):
         if self.pending_box is None:
             return
-        parsed = self.pending_box
         engine = self.printer.lookup_object("box").change_engine
-        epoch = self.print_stats.print_start_time
-        engine.parsed_epoch = epoch if parsed else None
-        engine.prepared_epoch = epoch
+        engine.prepared_epoch = self.print_stats.print_start_time
         self.pending_box = None
 
     # Snapshot --------------------------------------------------------
@@ -1686,7 +1688,7 @@ class PowerLossRecovery:
             raise ValueError("recovery clearance exceeds Z reference")
         self.z_align.perform_blocking_rise(
             target_z=clearance, rise_speed=self.recovery_z_speed,
-            reference_frame=snapshot["z_frame"])
+            reference_frame=snapshot["z_frame"], gcmd=gcmd)
 
         self.gcode_move.absolute_coord = True
         self.gcode_move.absolute_extrude = False
@@ -1703,13 +1705,13 @@ class PowerLossRecovery:
         box_prepared = self._restore_box(
             gcmd, snapshot["cfs"], heaters["extruder"])
         self._restore_mesh(snapshot["mesh"])
-        if box_prepared:
-            self.printer.lookup_object(
-                "box").change_engine.repush_after_filament_prepare()
         self._run("G1 X%.5f Y%.5f F%.3f" % (
             saved[0], saved[1], self.recovery_travel_speed * 60.0))
         self._run("G1 Z%.5f F%.3f" % (
             saved[2], self.recovery_z_speed * 60.0))
+        if box_prepared:
+            # Over the print now: push back what the prime's snap retracted.
+            self.printer.lookup_object("box").change_engine.pay_retract_debt()
         self._restore_tuning(snapshot)
         self._restore_gcode_state(state)
         self._restore_fans(fans)

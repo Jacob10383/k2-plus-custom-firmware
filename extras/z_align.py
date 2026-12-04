@@ -375,9 +375,12 @@ class ZAlign:
         if self._toolhead is None:
             return False
         try:
+            kin = self._toolhead.get_kinematics()
+            limits = getattr(kin, 'limits', None)
+            if limits is not None and len(limits) > 2:
+                return limits[2][0] <= limits[2][1]
             eventtime = self.reactor.monotonic()
-            homed_axes = self._toolhead.get_kinematics().get_status(
-                eventtime).get('homed_axes', '')
+            homed_axes = kin.get_status(eventtime).get('homed_axes', '')
         except Exception:
             _klog(
                 'failed reading toolhead Z homed state',
@@ -735,7 +738,7 @@ class ZAlign:
 
     def perform_blocking_rise(
             self, monitored=True, target_z=None, rise_speed=None,
-            reference_frame=None):
+            reference_frame=None, gcmd=None):
         if self._is_toolhead_z_homed():
             return False
         self._ensure_ready()
@@ -806,7 +809,7 @@ class ZAlign:
                     'normal' if monitored else 'unmonitored',
                     prime_dist, STARTUP_RISE_PRIME_SPEED)
                 prime_hmove = HomingMove(
-                    self.printer, endstops, self._toolhead)
+                    self.printer, endstops, self._toolhead, gcmd)
                 prime_hmove.homing_move(
                     prime_target, STARTUP_RISE_PRIME_SPEED,
                     triggered=monitored, check_triggered=False)
@@ -815,7 +818,7 @@ class ZAlign:
             self._record_bottom_anchor()
             target = list(pos)
             target[2] = target_z
-            hmove = HomingMove(self.printer, endstops, self._toolhead)
+            hmove = HomingMove(self.printer, endstops, self._toolhead, gcmd)
             hmove.homing_move(
                 target, move_speed, triggered=monitored, check_triggered=False)
             if monitored and getattr(hmove, 'triggered_endstops', ()):
@@ -857,9 +860,9 @@ class ZAlign:
                     'failed to restore Z rise limits',
                     level=logging.exception)
 
-    def perform_unmonitored_rise(self):
+    def perform_unmonitored_rise(self, gcmd=None):
         """Rise through the null-endstop reference-frame path."""
-        return self.perform_blocking_rise(monitored=False)
+        return self.perform_blocking_rise(monitored=False, gcmd=gcmd)
 
     def invalidate_homing_state(self):
         self._logical_z_applied = False
@@ -884,9 +887,10 @@ class ZAlign:
         return True
 
     def get_status(self, _eventtime):
+        z_known = self._is_toolhead_z_homed()
         bottom_z = None
         z_limit = None
-        if self._toolhead is not None and self._is_toolhead_z_homed():
+        if z_known:
             bottom_z = self.measured_bottom_z()
             z_limit = self._toolhead.get_kinematics().limits[2][1]
         return {
@@ -897,7 +901,7 @@ class ZAlign:
             'state': self._state,
             'target_z': self._target_z,
             'prepared_zmax': self._prepared_zmax,
-            'z_known': self._is_toolhead_z_homed(),
+            'z_known': z_known,
             'logical_z_applied': self._logical_z_applied,
             'last_retry_delta_steps': self._last_retry_delta_steps,
             'last_retry_delta_mm': self._last_retry_delta_mm,

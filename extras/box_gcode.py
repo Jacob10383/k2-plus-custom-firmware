@@ -1,6 +1,6 @@
 # Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
-"""Read Orca's tool usage, filament profiles, temperatures, and purge matrix."""
+"""Read Orca's tool usage, filament, temperatures, purges and retracts."""
 
 import math
 import os
@@ -18,7 +18,10 @@ def read_metadata(path):
         footer = footer.partition(b"\n")[2]
     fields = dict(re.findall(
         r"^;[ \t]*(filament used \[mm\]|filament_colour|filament_type|filament_settings_id|"
-        r"flush_volumes_matrix|nozzle_temperature|nozzle_temperature_initial_layer)"
+        r"flush_volumes_matrix|nozzle_temperature|nozzle_temperature_initial_layer|"
+        r"retract_length_toolchange|retraction_length|filament_retract_length_toolchange|"
+        r"filament_retraction_length|single_extruder_multi_material|"
+        r"use_firmware_retraction|enable_prime_tower|wipe_tower_type)"
         r"[ \t]*=[ \t]*([^\r\n]*)", footer.decode("utf-8", errors="replace"), re.M))
 
     def numbers(key):
@@ -49,4 +52,40 @@ def read_metadata(path):
               if size and size * size == len(volumes) else None)
     return {"tools": tools, "matrix": matrix,
             "temp_print": numbers("nozzle_temperature"),
-            "temp_initial_layer": numbers("nozzle_temperature_initial_layer")}
+            "temp_initial_layer": numbers("nozzle_temperature_initial_layer"),
+            "toolchange_retract": _toolchange_retracts(fields, numbers, len(lengths))}
+
+
+def _toolchange_retracts(fields, numbers, tools):
+    """Per tool, what Orca retracts before a T; None when unknown."""
+    flag = lambda key: fields.get(key, "").strip()
+    if (flag("single_extruder_multi_material") != "1"
+            or flag("use_firmware_retraction") != "0"):
+        # Other printers, other slicers, or G10/G11 lengths from Klipper.
+        return None
+    toolchange = numbers("retract_length_toolchange")
+    normal = numbers("retraction_length")
+    if not toolchange or not normal:
+        return None
+
+    def per_tool(key, default, count):
+        values = []
+        for value in fields.get(key, "").split(","):
+            try:
+                number = float(value)
+            except ValueError:
+                number = default  # "nil": the printer's value
+            values.append(number if math.isfinite(number) and number >= 0
+                          else default)
+        return (values + [default] * count)[:count]
+
+    # Orca leaves out an override that is nil for every filament.
+    count = max([tools] + [len(fields.get(key, "").split(",")) for key in (
+        "filament_retract_length_toolchange", "filament_retraction_length")])
+    tool_toolchange = per_tool(
+        "filament_retract_length_toolchange", toolchange[0], count)
+    tool_normal = per_tool("filament_retraction_length", normal[0], count)
+    # Only a type1 tower skips the normal retract.
+    if flag("enable_prime_tower") == "1" and flag("wipe_tower_type") == "type1":
+        return tool_toolchange
+    return [max(pair) for pair in zip(tool_toolchange, tool_normal)]

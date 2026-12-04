@@ -165,8 +165,9 @@ def _klog(msg, *args, level=logging.info):
 
 
 class _VirtualSDGCodeObserver:
-    def __init__(self, delegate, owner):
-        self.delegate = delegate
+    def __init__(self, sd, owner):
+        self.sd = sd
+        self.delegate = sd.gcode
         self.owner = owner
         self.enabled = True
 
@@ -174,14 +175,28 @@ class _VirtualSDGCodeObserver:
         return getattr(self.delegate, name)
 
     def run_script(self, script):
-        result = self.delegate.run_script(script)
+        held = False
         if self.enabled:
-            try:
-                self.owner._observe_sd_line(script)
-            except Exception:
-                self.enabled = False
-                _klog('runout feature observer disabled', level=logging.exception)
-        return result
+            owner = self.owner
+            if (owner.runout_defer_active
+                    or (script and (script[0] == ";" or script[0] <= " "))):
+                try:
+                    held = owner._observe_sd_line(script)
+                except self.delegate.error:
+                    raise  # Runout failed unpaused: end the print.
+                except Exception:
+                    self.enabled = False
+                    _klog('runout feature observer disabled', level=logging.exception)
+        if held:
+            # Replay this line after the runout.
+            self.sd.set_file_position(self.sd.file_position)
+            return None
+        try:
+            return self.delegate.run_script(script)
+        except self.delegate.error:
+            # The print ends; let on_error_gcode through.
+            self.owner.cancel_runout_defer()
+            raise
 
 
 def _parse_retry_moves(text, error):
@@ -231,6 +246,11 @@ def _fetch_spoolman_spool(spool_id):
         return spool if int(spool["id"]) == spool_id else None
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def _paired_lanes(mask):
+    """Slots A/B and C/D share an RFID reader: each bit's partner."""
+    return ((mask & 0b0101) << 1) | ((mask & 0b1010) >> 1)
 
 
 def _join_and(items):
@@ -595,6 +615,7 @@ class Box:
         self.tail_travel = None  # extruder mm since the tail's spool ran out
         self._clear_runout_state()
         self.runout_defer_active = False
+        self.runout_defer_limit = None  # extruder position the tail lasts to
         self._kalico_runout_taken = False
         self.runout_feature = None
         self.fault_generation = 0
@@ -623,6 +644,10 @@ class Box:
         self.box_misses = {}
         # Filament at more than one hub lane: (addresses, message) or None.
         self.path_conflict = None
+        # address -> local slot of a newly inserted spool the box is working
+        # on by itself, and address -> hub lanes that are real filament.
+        self.insert_jobs = {}
+        self.real_lanes = {}
         # Failing poll steps: key -> the error last logged for it.
         self.contained_errors = {}
         self.last_status = None
@@ -669,9 +694,9 @@ class Box:
                 event, self.change_engine.reset_print_recovery)
             self.printer.register_event_handler(
                 event, self._reset_runout_defer)
-        # After reset_print_recovery, which clears the previous job's map.
+        # After reset_print_recovery clears the last job.
         self.printer.register_event_handler(
-            "virtual_sdcard:load_file", self._apply_next_print_map)
+            "virtual_sdcard:load_file", self._load_print_file)
         self.printer.register_event_handler(
             "print_stats:complete_printing",
             lambda *args: self._report_tail_after_print(True))
@@ -703,7 +728,7 @@ class Box:
              "Clean the nozzle; RETURN=1 comes back afterwards"),
             ("BOX_GO_TO_WASTEBIN", self.cmd_wastebin, "Move to the wastebin"),
             ("PARSE_FLUSH_VOLUMES", self.change_engine.parse_flush_volumes,
-             "Parse slicer flush metadata"),
+             "Does nothing; Box reads the print file when it opens"),
             ("BOX_RUNOUT_CHECK", self.cmd_runout,
              "Handle CFS runout"),
             ("_BOX_PAUSE_CAPTURE", self.change_engine.capture_pause,
@@ -746,7 +771,15 @@ class Box:
 
     def cmd_runout(self, gcmd):
         self.cancel_runout_defer()
-        return self.change_engine.runout(gcmd)
+        # Deaf to the sensor until handled, as Kalico is while it handles
+        # one: the retract and tail feed move the tail across it again.
+        helper = self._filament_sensor().runout_helper
+        helper.min_event_systime = self.reactor.NEVER
+        try:
+            return self.change_engine.runout(gcmd)
+        finally:
+            helper.min_event_systime = (
+                self.reactor.monotonic() + helper.event_delay)
 
     def _serial_ready(self, *args):
         if self.enumeration_started:
@@ -830,9 +863,9 @@ class Box:
         sd = self.printer.lookup_object("virtual_sdcard", None)
         if sd is None or isinstance(sd.gcode, _VirtualSDGCodeObserver):
             return
-        sd.gcode = _VirtualSDGCodeObserver(sd.gcode, self)
+        sd.gcode = _VirtualSDGCodeObserver(sd, self)
 
-    def _handle_filament_runout(self, _eventtime, sensor):
+    def _handle_filament_runout(self, eventtime, sensor):
         if sensor != "filament_sensor":
             return
         sd = self.printer.lookup_object("virtual_sdcard", None)
@@ -841,6 +874,10 @@ class Box:
                      and self.filament_sensor_enabled())
             self._kalico_runout_taken = False
             if armed:
+                switch = self._filament_sensor()
+                self.runout_defer_limit = (
+                    switch.get_extruder_pos(eventtime)
+                    + switch.runout_helper.runout_distance)
                 self.runout_defer_active = True
             _klog("filament sensor runout event; %s",
                   "watching for infill" if armed else "infill watch not armed")
@@ -848,15 +885,45 @@ class Box:
             _klog('runout defer arm failed', level=logging.exception)
 
     def _observe_sd_line(self, line):
+        """True when a deferred runout was handled ahead of this line."""
         marker = line.lstrip()
-        if marker.upper().startswith(";TYPE:"):
+        if marker.startswith(";") and marker[:6].upper() == ";TYPE:":
             self.runout_feature = marker.split(":", 1)[1].strip().lower()
-        if (self.runout_defer_active
-                and "infill" in (self.runout_feature or "")):
-            _klog(
-                "runout defer dispatching BOX_RUNOUT_CHECK at feature=%s",
-                self.runout_feature)
+        if not self.runout_defer_active:
+            return False
+        if "infill" in (self.runout_feature or ""):
+            reason = "feature=%s" % self.runout_feature
+        elif self._queued_extruder_position(marker) > self.runout_defer_limit:
+            # The pause waits for queued moves, so they count.
+            reason = "runout distance, feature=%s" % self.runout_feature
+        else:
+            return False
+        _klog("runout defer dispatching BOX_RUNOUT_CHECK at %s", reason)
+        try:
             self.gcode.run_script("BOX_RUNOUT_CHECK")
+        except Exception:
+            sd = self.printer.lookup_object("virtual_sdcard")
+            if not sd.must_pause_work:
+                raise
+            # Paused anyway; RESUME replays the line.
+            _klog("deferred runout check failed", level=logging.exception)
+        return True
+
+    def _queued_extruder_position(self, line):
+        """Toolhead E after this line, read as gcode_move reads G0-G3."""
+        position = self.printer.lookup_object("toolhead").get_position()[3]
+        words = line.split(";", 1)[0].split()
+        if not words or words[0] not in ("G0", "G1", "G2", "G3"):
+            return position
+        for word in words[1:]:
+            if word[0] == "E":
+                move = self.printer.lookup_object("gcode_move")
+                extrude = float(word[1:]) * move.extrude_factor
+                if move.absolute_extrude:
+                    extrude += move.base_position[3] - move.last_position[3]
+                # A retraction cannot undo queued moves.
+                return position + max(extrude, 0.0)
+        return position
 
     def cancel_runout_defer(self):
         self.runout_defer_active = False
@@ -876,6 +943,7 @@ class Box:
 
     def _disconnect(self, *args):
         self.change_engine.reset_print_mapping()
+        self.change_engine.clear_print_metadata()
         self.discard_next_print_map("Klipper disconnected")
         self._invalidate_tracking_session()
         self.spoolman_generation += 1
@@ -890,6 +958,8 @@ class Box:
         self.snapped = None
         self.path_conflict = None
         self.conflict_paused = None
+        self.insert_jobs.clear()
+        self.real_lanes.clear()
         self.reactor.update_timer(self.poll_timer, self.reactor.NEVER)
 
     def get_status(self, eventtime):
@@ -1288,6 +1358,9 @@ class Box:
             "SET_FILAMENT_SENSOR SENSOR=filament_sensor ENABLE=1")
 
     def disable_filament_sensor(self):
+        # Filament moves next: a deferred runout is handled or replaced.
+        if self.runout_defer_active:
+            self.cancel_runout_defer()
         self.gcode.run_script_from_command(
             "SET_FILAMENT_SENSOR SENSOR=filament_sensor ENABLE=0")
 
@@ -1551,7 +1624,23 @@ class Box:
         _klog("%s tool map for %s: %s",
               action, filename, self._describe_print_map(mapping))
 
-    def _apply_next_print_map(self, *args):
+    def _load_print_file(self, *args):
+        """Every print start loads its file here: the one read of its data."""
+        sd = self.printer.lookup_object("virtual_sdcard")
+        path = sd.current_file.name
+        filename = os.path.relpath(path, sd.sdcard_dirname)
+        metadata = read_error = None
+        try:
+            metadata = read_metadata(path)
+        except Exception as exc:
+            read_error = exc
+        _klog("%s metadata: %s", filename, read_error or {
+            key: metadata[key] is not None
+            for key in ("matrix", "temp_print", "temp_initial_layer")})
+        self.change_engine.set_print_metadata(metadata)
+        self._apply_next_print_map(sd, filename, metadata, read_error)
+
+    def _apply_next_print_map(self, sd, filename, metadata, read_error):
         """Install a BOX_PRINT_MAP map on the file the next print loaded.
 
         Runs inside the start command, so raising refuses the print before
@@ -1565,12 +1654,11 @@ class Box:
             self.discard_next_print_map("expired before a print loaded")
             return
         self.next_print_map = None
-        sd = self.printer.lookup_object("virtual_sdcard")
-        path = sd.current_file.name
-        filename = os.path.relpath(path, sd.sdcard_dirname)
         error = self.gcode.error
         try:
-            used = self._used_tools(error, read_metadata(path)["tools"])
+            if read_error is not None:
+                raise read_error
+            used = self._used_tools(error, metadata["tools"])
             self._check_map_tools(error, used, mapping)
             self._check_print_targets(error, mapping)
             self._register_tools(used)
@@ -2566,18 +2654,18 @@ class Box:
             self.move_to_wastebin()
             toolhead.wait_moves()
 
-    def flush_clean_snap(self, fan_after=None):
+    def flush_clean_snap(self, fan_after=None, retract_mm=SNAP_RETRACT_MM):
         toolhead = self.printer.lookup_object("toolhead")
         toolhead.wait_moves()
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=_box_snap_clean")
         try:
             with self.part_fan_override(self.snap_fan_speed, restore=fan_after):
-                self.gcode.run_script_from_command(
-                    "G4 P%d" % self.snap_fan_dwell_ms)
+                # Retract, then let the fan harden the blob for the clean.
                 self.gcode.run_script_from_command("M83")
                 self.gcode.run_script_from_command(
-                    "G1 E-%.1f F%.0f" % (
-                        SNAP_RETRACT_MM, self.retract_velocity))
+                    "G1 E-%g F%.0f" % (retract_mm, self.retract_velocity))
+                self.gcode.run_script_from_command(
+                    "G4 P%d" % self.snap_fan_dwell_ms)
                 toolhead.wait_moves()
                 self.nozzle_clean()
                 toolhead.wait_moves()
@@ -3214,7 +3302,7 @@ class Box:
             if reply is _DRAINING:
                 continue
             replies[address] = reply
-            mask = (reply.downstream_mask or 0) & 0x0F
+            mask = self._real_lanes(address, reply)
             if mask:
                 lanes[address] = mask
         self.box_replies = replies
@@ -3340,8 +3428,7 @@ class Box:
             address for address in previous[0]
             if address not in replies and self._box_online(address))
         for address in held:
-            last = self.box_last.get(address)
-            mask = 0 if last is None else (last.downstream_mask or 0) & 0x0F
+            mask = self.real_lanes.get(address, 0)
             if mask:
                 lanes[address] = mask
         lit = sorted(lanes.items())
@@ -3365,6 +3452,54 @@ class Box:
         if conflict is None:
             self.conflict_paused = None
         return conflict
+
+    def _real_lanes(self, address, reply):
+        """The reply's hub lanes, less those lit by the box's own insert work.
+
+        0x02 reports the slot it works on busy; during an RFID read the
+        paired slot's feeder can reach the hub too.
+        """
+        mask = (reply.downstream_mask or 0) & 0x0F
+        fresh = mask & ~self.real_lanes.get(address, 0)
+        job = self.insert_jobs.get(address)
+        if job is None and not fresh:
+            self.real_lanes[address] = mask
+            return mask
+        # The job's own slot first; the box may have queued another.
+        near = fresh | _paired_lanes(fresh)
+        candidates = ([] if job is None else [job]) + [
+            local for local in range(SLOTS_PER_BOX)
+            if near & (1 << local) and local != job]
+        busy = self._busy_local(address, candidates, job)
+        if busy != job:
+            _klog("box %d insert work: slot %s -> %s, lanes 0x%x",
+                  address, job, busy, mask)
+        if busy is None:
+            self.insert_jobs.pop(address, None)
+        else:
+            self.insert_jobs[address] = busy
+            transient = 1 << busy
+            if reply.box_state == box_protocol.BOX_STATE_PRELOAD:
+                transient |= _paired_lanes(transient)
+            mask &= ~(fresh & transient)
+        self.real_lanes[address] = mask
+        return mask
+
+    def _busy_local(self, address, candidates, job):
+        """The candidate slot 0x02 reports busy; job if a query fails."""
+        for local in candidates:
+            try:
+                sample = self._query_rfid_sample(
+                    self._global_slot(address, local))
+            except Exception as exc:
+                _klog("box %d busy query failed: %s", address, exc,
+                      level=logging.warning)
+                return job
+            if sample is None:
+                return job
+            if sample[0].lower() == "busy":
+                return local
+        return None
 
     @staticmethod
     def _path_conflict_message(lit):
@@ -3772,6 +3907,9 @@ class Box:
                 raise BoxError(
                     "%s is already loaded; unload it before loading %s"
                     % (self.slot_label(live.loaded_slot), self.slot_label(slot)))
+            # A tail's runout may still be deferred; this load replaces it.
+            if self.runout_defer_active:
+                self.cancel_runout_defer()
             if (live.loaded_slot == slot and live.filament_detected
                     and self._fatal_episode(address, live.status_code)):
                 return self._recover_loaded_path(

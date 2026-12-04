@@ -22,6 +22,7 @@ import hashlib
 import os
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -110,6 +111,13 @@ LINUX_BANNER = b"Linux version "
 SQUASHFS_MAGIC = b"hsqs"
 EXT_MAGIC_OFFSET = 1024 + 56
 EXT_MAGIC = b"\x53\xef"
+
+BOOT_RESOURCE_PARTITION_NAME = "boot-resource"
+BOOT_RESOURCE_MAGIC_FILE = "magic.bin"
+BOOT_LOGO_FILE = "bootlogo.bmp"
+BOOT_LOGO_BACKUP_FILE = "bootlogo.bak"
+BMP_MAGIC = b"BM"
+BMP_HEADER_SIZE = 54
 
 
 # ---------------------------------------------------------------------------
@@ -842,6 +850,198 @@ def restore_slot_to_live(slot_name: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# U-Boot boot logo (shared boot-resource FAT16 partition)
+# ---------------------------------------------------------------------------
+
+def detect_boot_resource_device(cmdline: str | None = None) -> Path | None:
+    """Resolve boot-resource@<part> from /proc/cmdline (e.g. /dev/mmcblk0p1)."""
+    if cmdline is None:
+        try:
+            cmdline = Path("/proc/cmdline").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+    for token in cmdline.split():
+        if not token.startswith("partitions="):
+            continue
+        for part in token[len("partitions="):].split(":"):
+            name, sep, dev = part.partition("@")
+            if sep and name == BOOT_RESOURCE_PARTITION_NAME:
+                if dev.startswith("mmcblk0p") and dev[len("mmcblk0p"):].isdigit():
+                    return Path("/dev") / dev
+                return None
+    return None
+
+
+def _device_is_mounted(dev: Path, mounts_path: Path = Path("/proc/mounts")) -> bool:
+    dev_str = str(dev)
+    try:
+        with mounts_path.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if parts and parts[0] == dev_str:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_valid_boot_logo(path: Path) -> bool:
+    """Return True if path is a regular, complete uncompressed BMP; raise on I/O errors."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if st.st_size < BMP_HEADER_SIZE:
+        return False
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(BMP_HEADER_SIZE)
+    except FileNotFoundError:
+        return False
+    if len(hdr) < BMP_HEADER_SIZE or hdr[:len(BMP_MAGIC)] != BMP_MAGIC:
+        return False
+    bf_size = struct.unpack_from("<I", hdr, 2)[0]
+    bf_off_bits = struct.unpack_from("<I", hdr, 10)[0]
+    bi_size, bi_width, bi_height = struct.unpack_from("<Iii", hdr, 14)
+    bi_bit_count = struct.unpack_from("<H", hdr, 28)[0]
+    bi_compression = struct.unpack_from("<I", hdr, 30)[0]
+    if bi_size < 40 or bi_width <= 0 or bi_height == 0:
+        return False
+    if bi_bit_count not in (16, 24, 32) or bi_compression != 0:
+        return False
+    row_bytes = ((bi_width * bi_bit_count + 31) // 32) * 4
+    pixel_bytes = row_bytes * abs(bi_height)
+    if bf_off_bits < BMP_HEADER_SIZE or bf_size < bf_off_bits + pixel_bytes:
+        return False
+    return st.st_size >= bf_size
+
+
+def _path_present(path: Path) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_boot_logo_in_dir(mnt: Path, to_slot: str) -> bool:
+    """Hide or restore bootlogo.bmp inside a mounted boot-resource directory."""
+    if not (mnt / BOOT_RESOURCE_MAGIC_FILE).is_file():
+        log_warn(f"boot-resource missing {BOOT_RESOURCE_MAGIC_FILE}; skipping boot logo update")
+        return False
+
+    logo = mnt / BOOT_LOGO_FILE
+    backup = mnt / BOOT_LOGO_BACKUP_FILE
+    logo_valid = _is_valid_boot_logo(logo)
+    backup_valid = _is_valid_boot_logo(backup)
+    changed = False
+
+    if to_slot == "custom":
+        if logo_valid:
+            os.replace(str(logo), str(backup))
+            changed = True
+            log("hid Creality boot logo")
+        elif _path_present(logo):
+            if backup_valid:
+                logo.unlink()
+                changed = True
+                log("removed invalid bootlogo.bmp (kept Creality backup)")
+            else:
+                log_warn(f"{BOOT_LOGO_FILE} is not a valid BMP and no backup exists; leaving untouched")
+                return False
+        elif backup_valid:
+            log("Creality boot logo already hidden")
+        else:
+            log_warn(f"{BOOT_LOGO_FILE} not found on boot-resource; skipping")
+            return False
+    elif to_slot == "stock":
+        if logo_valid:
+            if _path_present(backup):
+                backup.unlink()
+                changed = True
+            log("Creality boot logo already present")
+        elif backup_valid:
+            os.replace(str(backup), str(logo))
+            changed = True
+            log("restored Creality boot logo")
+        else:
+            log_warn(f"{BOOT_LOGO_BACKUP_FILE} not found on boot-resource; skipping")
+            return False
+    else:
+        raise ValueError(f"unknown target slot {to_slot!r}")
+
+    if changed:
+        _fsync_dir(mnt)
+        subprocess.run(["sync"], check=False)
+    return True
+
+
+def sync_boot_logo(to_slot: str) -> bool:
+    """Best-effort toggle of Creality's U-Boot bootlogo.bmp on boot-resource."""
+    mnt: str | None = None
+    mounted = False
+    dev: Path | None = None
+    ok = False
+    try:
+        dev = detect_boot_resource_device()
+        if dev is None:
+            log_warn("could not find boot-resource partition in /proc/cmdline; skipping boot logo update")
+            return False
+        if not dev.exists():
+            log_warn(f"{dev} does not exist; skipping boot logo update")
+            return False
+        if _device_is_mounted(dev):
+            log_warn(f"{dev} is already mounted; skipping boot logo update")
+            return False
+
+        mnt = tempfile.mkdtemp(prefix="swap-bootres-")
+        res = subprocess.run(
+            ["mount", "-t", "vfat", "-o", "rw", str(dev), mnt],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.strip() or f"exit {res.returncode}"
+            log_warn(f"could not mount {dev} ({detail}); skipping boot logo update")
+            return False
+        mounted = True
+        ok = _sync_boot_logo_in_dir(Path(mnt), to_slot)
+    except Exception as exc:
+        log_warn(f"boot logo update failed ({exc}); continuing swap")
+        ok = False
+    finally:
+        unmounted = True
+        if mounted and mnt is not None:
+            try:
+                umount = subprocess.run(["umount", mnt], capture_output=True, text=True)
+                if umount.returncode != 0:
+                    detail = umount.stderr.strip() or f"exit {umount.returncode}"
+                    log_warn(f"could not unmount {dev} at {mnt}: {detail}")
+                    unmounted = False
+                    ok = False
+            except Exception as exc:
+                log_warn(f"could not unmount {dev} at {mnt}: {exc}")
+                unmounted = False
+                ok = False
+        if unmounted and mnt is not None:
+            try:
+                os.rmdir(mnt)
+            except OSError:
+                pass
+    return ok
+
+
+# ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
 
@@ -944,6 +1144,14 @@ def cmd_swap(args: argparse.Namespace) -> None:
 
     with step(f"Restoring U-Boot env snapshot for '{to_slot}'", "U-Boot env restored"):
         restore_slot_env(to_slot)
+
+    logo_title = (
+        "Hiding Creality boot logo"
+        if to_slot == "custom"
+        else "Restoring Creality boot logo"
+    )
+    with step(logo_title, "Creality boot logo checked"):
+        sync_boot_logo(to_slot)
 
     success("Swap complete")
     if not args.no_reboot:

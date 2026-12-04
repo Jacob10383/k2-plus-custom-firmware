@@ -13,6 +13,7 @@ from contextlib import contextmanager
 
 
 _COORD_EPSILON = 1.0e-9
+_UNSET = object()
 # Compensated service-move words are rounded to 9 decimals, so the toolhead
 # lands within 1e-9 of its target. Targets on a travel limit are stepped this
 # far inside it. Callers compare positions to 1e-6.
@@ -29,6 +30,8 @@ def _klog(msg, *args, level=logging.info):
 
 
 class ExtendedZoneTransform:
+    _skew = _UNSET
+
     def __init__(self, config):
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object("gcode")
@@ -55,6 +58,9 @@ class ExtendedZoneTransform:
         self.last_position = [0.0, 0.0, 0.0, 0.0]
         self._installed = False
         self._active_y_max = None
+        self._y_threshold = self.standard_y_max + _COORD_EPSILON
+        self._in_standard_envelope = False
+        self._skew = _UNSET
         self._arc_handlers_installed = False
         self._arc_plane = "xy"
 
@@ -68,6 +74,7 @@ class ExtendedZoneTransform:
 
     def _handle_ready(self):
         self.toolhead = self.printer.lookup_object("toolhead")
+        self._skew = self.printer.lookup_object("skew_correction", None)
         self._install_transform_chain()
         self._install_arc_handlers()
         self._apply_y_envelope(self.standard_y_max)
@@ -123,6 +130,9 @@ class ExtendedZoneTransform:
             kin.limits[1] = (min_y, desired_y_max)
 
         self._active_y_max = desired_y_max
+        self._in_standard_envelope = (
+            abs(desired_y_max - self.standard_y_max) < _COORD_EPSILON
+        )
         _klog("y envelope switched to %.1f", desired_y_max)
 
     def _check_homed_xy(self):
@@ -248,7 +258,9 @@ class ExtendedZoneTransform:
         return segments
 
     def _active_skew(self):
-        skew = self.printer.lookup_object("skew_correction", None)
+        skew = self._skew
+        if skew is _UNSET:
+            skew = self._skew = self.printer.lookup_object("skew_correction", None)
         if skew is None or not (
                 skew.xy_factor or skew.xz_factor or skew.yz_factor):
             return None
@@ -268,10 +280,27 @@ class ExtendedZoneTransform:
         return [skew.calc_unskew(point) for point in segments[:-1]] + [target]
 
     def move(self, newpos, speed):
-        if self.next_transform is None:
+        next_transform = self.next_transform
+        if next_transform is None:
             self._install_transform_chain()
-        if self.next_transform is None:
-            raise self.gcode.error("extended_zone_transform: transform chain not initialized")
+            next_transform = self.next_transform
+            if next_transform is None:
+                raise self.gcode.error("extended_zone_transform: transform chain not initialized")
+
+        y_thresh = self._y_threshold
+        if (self._in_standard_envelope
+                and self._active_skew() is None
+                and self.last_position[1] <= y_thresh
+                and newpos[1] <= y_thresh):
+            target = newpos if type(newpos) is list else list(newpos)
+            try:
+                next_transform.move(target, speed)
+            except self.printer.command_error:
+                current = list(self.last_position)
+                self._log_move_failure_context(current, target, [target], 0)
+                raise
+            self.last_position[:] = target
+            return
 
         target = list(newpos)
         current = list(self.last_position)
@@ -279,7 +308,7 @@ class ExtendedZoneTransform:
         segments = self._route_gcode(current, target)
         for idx, segment in enumerate(segments):
             try:
-                self.next_transform.move(segment, speed)
+                next_transform.move(segment, speed)
             except self.printer.command_error:
                 self._log_move_failure_context(current, target, segments, idx)
                 raise

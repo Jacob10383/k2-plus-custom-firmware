@@ -769,6 +769,10 @@ class BoxDriver:
             frame, self.address, CMD_RFID_CONTROL, RFID_FORCE_STATUSES)
 
 
+AUTO_DISCOVER_TIMEOUT = 1.1
+AUTO_QUERY_TIMEOUT = 0.1
+
+
 class AutoAddressClient:
     """Decoded A0/A1/A2 client; address policy and persistence live elsewhere."""
 
@@ -780,14 +784,14 @@ class AutoAddressClient:
             request_address, command, payload, header_byte=0x00)
         return self.serial.cmd_send_data_with_response(request, timeout)
 
-    def discover(self, timeout=1.0):
+    def discover(self, timeout=AUTO_DISCOVER_TIMEOUT):
         frame = self._exchange(
             BROADCAST_ADDRESS, AUTO_DISCOVER,
             (BROADCAST_ADDRESS, BROADCAST_ADDRESS), timeout)
         return None if not frame else decode_auto_reply(
             frame, AUTO_DISCOVER, BROADCAST_ADDRESS)
 
-    def query(self, address, timeout=0.5):
+    def query(self, address, timeout=AUTO_QUERY_TIMEOUT):
         address = _box_address(address)
         frame = self._exchange(address, AUTO_QUERY, (), timeout)
         return None if not frame else decode_auto_reply(

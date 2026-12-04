@@ -11,6 +11,10 @@ ADDRESS_WEDGE_WARNING = (
     "a power cycle.")
 MAX_ADDRESSES = 4
 LOADER_TO_APP_SETTLE = 2.0
+# A box the updater has just started can still be in its loader's 3 s
+# start_app wait (~3.2 s until app answers); three retries put the last A1
+# transmit past that window (~3.5-3.7 s) before calling a missing box gone.
+KNOWN_BOX_DISCOVERY_RETRIES = 3
 
 
 def _klog(msg, *args, level=logging.info):
@@ -47,6 +51,7 @@ class AutoAddressManager:
                     % (uniid.hex(), ",".join(str(item) for item in addresses)))
         online = {}
         occupied = set()
+        started_from_loader = set()
 
         for address in range(1, MAX_ADDRESSES + 1):
             if len(online) >= self.target_count:
@@ -61,28 +66,18 @@ class AutoAddressManager:
             _klog(
                 'A2 query address=%d uid=%s', address, uniid.hex(), level=logging.info)
             if reply.mode:
+                # A loader's address is the updater's temporary one, not the
+                # box's; discovery below gives the started app its own.
                 _klog(
                     'A2 address=%d uid=%s is in loader mode; starting app',
                     address, uniid.hex(), level=logging.info)
-                self._remember(known, address, uniid)
                 self._call(
                     errors, "start app for box %s" % uniid.hex(),
                     client.start_app)
+                started_from_loader.add(uniid)
                 if pause is not None:
                     pause(LOADER_TO_APP_SETTLE)
-                reply = self._call(
-                    errors, "verify app address %d" % address,
-                    client.query, address)
-                if reply is None:
-                    continue
-                if reply.uniid != uniid:
-                    errors.append(
-                        "address %d verification returned the wrong box identity"
-                        % address)
-                    continue
-                if reply.mode:
-                    errors.append("address %d remained in loader mode" % address)
-                    continue
+                continue
             occupied.add(address)
             self._remember(known, address, uniid)
             online[address] = uniid
@@ -91,10 +86,17 @@ class AutoAddressManager:
         # assignment removes it from discovery, so target_count remains a
         # strict performance bound even if a faulty client repeats a response.
         seen_discoveries = set()
+        retries = KNOWN_BOX_DISCOVERY_RETRIES
         while len(online) < self.target_count:
             reply = self._call(errors, "discover", client.discover)
             if reply is None:
                 _klog('A1 discovery response=none', level=logging.info)
+                missing = (
+                    (set(known.values()) | started_from_loader)
+                    - set(online.values()))
+                if missing and retries:
+                    retries -= 1
+                    continue
                 break
             uniid = reply.uniid
             _klog('A1 discovered uid=%s', uniid.hex(), level=logging.info)
@@ -125,6 +127,8 @@ class AutoAddressManager:
             online[target] = uniid
             occupied.add(target)
 
+        for uniid in started_from_loader - set(online.values()):
+            errors.append("box %s stayed in its loader" % uniid.hex())
         result = AutoAddressResult(
             online=dict(sorted(online.items())),
             known=dict(sorted(known.items())),
@@ -188,16 +192,18 @@ class AutoAddressManager:
         assigned = self._call(
             errors, "assign box %s to address %d" % (uniid.hex(), address),
             client.assign, uniid, address)
-        if assigned is None:
-            errors.append(
-                "assign address %d returned no valid response" % address)
-            errors.append(ADDRESS_WEDGE_WARNING)
-            return False
         verified = self._call(
             errors, "verify address %d" % address, client.query, address)
         if verified is None:
-            errors.append(
-                "address %d verification gave no response" % address)
+            # The box takes the address before it replies, so only silence
+            # here means the A0 failed.
+            if assigned is None:
+                errors.append(
+                    "assign address %d returned no valid response" % address)
+                errors.append(ADDRESS_WEDGE_WARNING)
+            else:
+                errors.append(
+                    "address %d verification gave no response" % address)
         elif verified.uniid != uniid:
             errors.append(
                 "address %d verification returned the wrong box identity"

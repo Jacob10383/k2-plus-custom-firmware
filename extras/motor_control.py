@@ -246,8 +246,13 @@ FRAME_STATUS_KNOWN = (
 
 
 def decode_protection_payload(payload: bytes) -> dict:
-    error_code = int.from_bytes(payload[:4].ljust(4, b"\x00"), "little")
-    warning_code = int.from_bytes(payload[4:8].ljust(4, b"\x00"), "little")
+    # [error u32][warning u32]; never pad a short reply into "healthy".
+    if len(payload) != 8:
+        raise RuntimeError(
+            "unexpected protection payload len=%d payload_hex=%s"
+            % (len(payload), bytes(payload).hex()))
+    error_code = int.from_bytes(payload[:4], "little")
+    warning_code = int.from_bytes(payload[4:8], "little")
     return {
         "error_code": error_code,
         "warning_code": warning_code,
@@ -485,6 +490,8 @@ def parse_response_frame(rx: bytes) -> dict:
 
 
 CALIBRATION_PARAM_IDS = (9, 25)
+# ID 25 is calibration spread, where near zero is good; only ID 9 flags uncalibrated.
+CALIBRATION_NEAR_ZERO_IDS = (9,)
 CALIBRATION_NEAR_ZERO_THRESHOLD = 0.15
 
 
@@ -541,8 +548,12 @@ def calibration_param_result(axis: str, param, param_id: int, value=None,
         "key": param.key,
         "param_id": param_id,
         "value": value,
-        "near_zero": is_near_zero_calibration_value(value),
-        "near_zero_threshold": CALIBRATION_NEAR_ZERO_THRESHOLD,
+        "near_zero": (
+            param_id in CALIBRATION_NEAR_ZERO_IDS
+            and is_near_zero_calibration_value(value)),
+        "near_zero_threshold": (
+            CALIBRATION_NEAR_ZERO_THRESHOLD
+            if param_id in CALIBRATION_NEAR_ZERO_IDS else None),
     }
 
 
@@ -673,6 +684,8 @@ CONTROL_OP_DISABLE = 0x01
 CONTROL_OP_QUERY = 0x04
 
 DATA_CLEAR_ERR_WARN = 0x05
+DATA_QUERY_ERR_WARN = 0x0B
+PROTECTION_STATUS_PAYLOAD_LEN = 8
 
 # Retry policy:
 # Normal motor firmware commands are idempotent enough to retry once at the
@@ -825,7 +838,7 @@ class MotorFirmwareClient:
             self, addr: int, func: int, payload: bytes = b"", *,
             timeout: float = MOTOR_NO_ACK_TIMEOUT) -> dict:
         packet = self._packet(addr, func, payload)
-        response = self.transport.send(packet, timeout=timeout, attempts=1)
+        response = self.transport.send_no_reply(packet, settle=timeout)
         response_bytes = None if response is None else bytes(response)
         response_hex = (
             None if response_bytes is None else response_bytes.hex())
@@ -1009,11 +1022,37 @@ class MotorFirmwareClient:
             "saved": True,
         }
 
+    @staticmethod
+    def _validate_protection_frame(frame: dict):
+        # Firmware sends 8 bytes and sets STATUS 0x02/0x04 from the same words.
+        payload = frame["payload"]
+        if len(payload) != PROTECTION_STATUS_PAYLOAD_LEN:
+            raise RuntimeError(
+                "unexpected protection payload len=%d payload_hex=%s"
+                % (len(payload), payload.hex()))
+        decoded = decode_frame_status(frame["status"])
+        if decoded["unknown"]:
+            raise RuntimeError(
+                "unexpected protection status 0x%02X (unknown bits 0x%02X)"
+                % (decoded["status"], decoded["unknown"]))
+        detail = decode_protection_payload(payload)
+        if (decoded["faulted"] != bool(detail["error_code"])
+                or decoded["warned"] != bool(detail["warning_code"])):
+            raise RuntimeError(
+                "protection status 0x%02X does not match payload "
+                "error=0x%08X warning=0x%08X"
+                % (decoded["status"], detail["error_code"],
+                   detail["warning_code"]))
+
     def protection(self, addr: int, data: int = 11,
                    timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
+        validator = None
+        if int(data) == DATA_QUERY_ERR_WARN:
+            validator = self._validate_protection_frame
         result, frame = self._acked_command(
             addr, FUNC_PROTECTION, bytes([int(data) & 0xFF]),
-            timeout=timeout, label="protection")
+            timeout=timeout, label="protection",
+            frame_validator=validator)
         frame, public = self._validated_frame_result(
             result, frame, "protection")
         return {
@@ -1090,12 +1129,21 @@ class MotorFirmwareClient:
             b"\x01",
             timeout=timeout)
 
+    def startup_poll_addr(
+            self, addr: int,
+            timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
+        """One try of startup_probe_addr; the caller polls until it answers."""
+        return self._startup_probe(addr, timeout, attempts=1)
+
     def startup_probe_addr(
             self, addr: int,
             timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
+        return self._startup_probe(addr, timeout, attempts=DEFAULT_ATTEMPTS)
+
+    def _startup_probe(self, addr: int, timeout: float, attempts: int) -> dict:
         result, frame = self._acked_command(
             addr, FUNC_READ_ADDR, b"\x02", timeout=timeout,
-            label="startup_probe")
+            attempts=attempts, label="startup_probe")
         frame, public = self._validated_frame_result(
             result, frame, "startup_probe")
         decoded = decode_frame_status(frame["status"])
@@ -1882,6 +1930,10 @@ class NozzleTransparentTransportAdapter:
         finally:
             self._send_busy = False
 
+    def send_no_reply(self, packet: bytes, settle: float) -> bytes | None:
+        """The nozzle MCU always reports back, so this is a short send."""
+        return self.send(packet, timeout=settle, attempts=1)
+
 # ──────────────────────────────────────────────────────────────────────────
 # serial485_transport
 # ──────────────────────────────────────────────────────────────────────────
@@ -1899,7 +1951,7 @@ class Serial485TransportAdapter:
         return self.serial485.priority_requests()
 
     def is_configured(self) -> bool:
-        return bool(self.serial485._status_fields()["connected"])
+        return bool(self.serial485.is_connected())
 
     def send(
             self, packet: bytes,
@@ -1909,6 +1961,10 @@ class Serial485TransportAdapter:
         wait_timeout = timeout if response_timeout is None else response_timeout
         return self.serial485.cmd_send_data_with_response(
             packet, wait_timeout, attempts=attempts)
+
+    def send_no_reply(self, packet: bytes, settle: float) -> bytes | None:
+        """Send a command the board never answers."""
+        return self.serial485.cmd_send_data_no_response(packet, settle=settle)
 
 # ──────────────────────────────────────────────────────────────────────────
 # motor_axis_target
@@ -2171,14 +2227,19 @@ class MotorAxisController:
             "probe_addr": 0xFF,
         }
 
+    def serial_target_addrs(self) -> list:
+        return sorted(target.addr for target in self._serial_targets.values())
+
     def probe_serial_axes(
             self, timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
         results = {}
-        for addr in sorted(
-                target.addr for target in self._serial_targets.values()):
+        for addr in self.serial_target_addrs():
             results[f"0x{addr:02X}"] = self.serial_client.startup_probe_addr(
                 addr, timeout=timeout)
         return results
+
+    def poll_serial_addr(self, addr: int, timeout: float) -> dict:
+        return self.serial_client.startup_poll_addr(addr, timeout=timeout)
 
     def read_extruder_addr(
             self, timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
@@ -2327,6 +2388,7 @@ class MotorControlConfigModel:
     pins: dict[str, MotorPinConfig]
     motor_axes: tuple[str, ...] = KINEMATIC_AXES
     mcu_temperature_sensors: tuple[str, ...] = KINEMATIC_AXES + EXTRUDER_AXES
+    suppressed_calibration_axes: tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls, config, param_options=()):
@@ -2354,21 +2416,33 @@ class MotorControlConfigModel:
                 pin_desc = stepper.get(kind + "_pin")
                 pins[f"motor_{axis}_{kind}"] = MotorPinConfig(
                     raw=pin_desc, pin_desc=pin_desc)
-        sensor_option = config.get(
-            "mcu_temperature_sensors", ", ".join(managed_axes)).strip().lower()
-        sensor_axes = () if sensor_option in ("", "none") else tuple(
-            axis.strip() for axis in sensor_option.split(","))
-        if any(axis not in managed_axes for axis in sensor_axes):
-            raise config.error(
-                "mcu_temperature_sensors must be a comma-separated list of "
-                "%s, or none" % (", ".join(managed_axes),))
+        sensor_axes = cls._parse_axis_list(
+            config, "mcu_temperature_sensors", ", ".join(managed_axes),
+            managed_axes)
+        suppressed_calibration_axes = cls._parse_axis_list(
+            config, "suppressed_calibration_axes", "", managed_axes)
         return cls(
             raw_options=raw,
             cut_pos_offset=config.getfloat("cut_pos_offset", 0.4),
             pins=pins,
             motor_axes=motor_axes,
-            mcu_temperature_sensors=tuple(dict.fromkeys(sensor_axes)),
+            mcu_temperature_sensors=sensor_axes,
+            suppressed_calibration_axes=suppressed_calibration_axes,
         )
+
+    @staticmethod
+    def _parse_axis_list(
+            config, option: str, default: str,
+            managed_axes: tuple[str, ...]) -> tuple[str, ...]:
+        raw = config.get(option, default).strip().lower()
+        if raw in ("", "none"):
+            return ()
+        axes = tuple(axis.strip() for axis in raw.split(","))
+        if any(axis not in managed_axes for axis in axes):
+            raise config.error(
+                "%s must be a comma-separated list of %s, or none"
+                % (option, ", ".join(managed_axes)))
+        return tuple(dict.fromkeys(axes))
 
     @staticmethod
     def _parse_motor_axes(config) -> tuple[str, ...]:
@@ -2466,19 +2540,21 @@ class Mot2AxisTempSensor:
         self.temperature = 0.0
         self.measured_min = 99999999.0
         self.measured_max = 0.0
+        self.note(0.0)
 
     def note(self, temp: float):
         self.temperature = float(temp)
         if temp:
             self.measured_min = min(self.measured_min, self.temperature)
             self.measured_max = max(self.measured_max, self.temperature)
-
-    def get_status(self, _eventtime):
-        return {
+        self._status = {
             "temperature": round(self.temperature, 2),
             "measured_min_temp": round(self.measured_min, 2),
             "measured_max_temp": round(self.measured_max, 2),
         }
+
+    def get_status(self, _eventtime):
+        return self._status
 
 
 class Mot2TempSensorHub:
@@ -2640,6 +2716,10 @@ def _klog(msg, *args, level=logging.info):
 
 DEFAULT_REGISTRY_PATH = Path(__file__).parent / "motor_map.json"
 STARTUP_AUTO_RETRY_DELAY = 2.0
+# A motor app sits at 0x80 until a 0xFF 0x0E 0x01 broadcast sent after it has
+# booted, so discovery repeats it and re-probes missing motors until this ends.
+STARTUP_DISCOVERY_WINDOW = 10.0
+STARTUP_DISCOVERY_PROBE_TIMEOUT = 0.1
 STARTUP_AUTO_RETRY_LIMIT = 3
 PROTECTION_QUERY_DATA = 11
 STALL_EVENT_MIN_INTERVAL = 0.100
@@ -2709,6 +2789,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self.config_model.raw_options)
         self.kinematic_axes = self.config_model.motor_axes
         self.managed_axes = self.kinematic_axes + EXTRUDER_AXES
+        self.suppressed_calibration_axes = (
+            self.config_model.suppressed_calibration_axes)
         self.transport = Serial485TransportAdapter.from_printer(self.printer)
         self.extruder_transport = NozzleTransparentTransportAdapter(
             nozzle_mcu)
@@ -2817,6 +2899,10 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             ("MOTOR_CALIBRATE", self.cmd_MOTOR_CALIBRATE,
              "MOTOR_CALIBRATE AXIS=%s [DETAIL=raw] | MOTOR_CALIBRATE AXIS=E STAGE=encoder|offset|1|2 [DETAIL=raw]"
              % (self._format_axis_labels(self.kinematic_axes),)),
+            ("MOTOR_SUPPRESS_CALIBRATION_WARNING",
+             self.cmd_MOTOR_SUPPRESS_CALIBRATION_WARNING,
+             "MOTOR_SUPPRESS_CALIBRATION_WARNING AXIS=%s [ENABLE=1|0]"
+             % (self._format_axis_labels(self.managed_axes),)),
         ))
 
     def _register_debug_commands(self):
@@ -3019,17 +3105,25 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             ]
             label_text = "/".join(labels)
             command_axes = "".join(labels)
-            subject, verb = (
-                ("Motor", "is") if len(labels) == 1 else ("Motors", "are"))
+            subject, verb, noun, works = (
+                ("Motor", "is", "motor", "works")
+                if len(labels) == 1
+                else ("Motors", "are", "motors", "work")
+            )
             warnings.append(
                 "%s %s %s not calibrated. Calibrate with "
-                "MOTOR_CALIBRATE AXIS=%s."
-                % (subject, label_text, verb, command_axes))
+                "MOTOR_CALIBRATE AXIS=%s. If the %s %s fine, this can be "
+                "ignored. To suppress this message, run "
+                "MOTOR_SUPPRESS_CALIBRATION_WARNING AXIS=%s."
+                % (subject, label_text, verb, command_axes, noun, works,
+                   command_axes))
         if has_extruder:
             warnings.append(
                 "Motor E is not calibrated. Calibrate with MOTOR_CALIBRATE "
                 "AXIS=E STAGE=encoder, power cycle, then MOTOR_CALIBRATE "
-                "AXIS=E STAGE=offset.")
+                "AXIS=E STAGE=offset. If the motor works fine, this can be "
+                "ignored. To suppress this message, run "
+                "MOTOR_SUPPRESS_CALIBRATION_WARNING AXIS=E.")
         return warnings
 
     @staticmethod
@@ -3349,12 +3443,37 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         )
 
     def _startup_discover_serial_targets(self):
+        start = self.reactor.monotonic()
+        deadline = start + STARTUP_DISCOVERY_WINDOW
+        result = {}
+        errors = {}
+        passes = 0
         try:
             self.pin_manager.set_motor_pin_dir()
-            prepared = self.axes.prepare_serial_bus()
-            result = self.axes.probe_serial_axes(timeout=MOTOR_COMMAND_TIMEOUT)
+            # Ahead of queued box traffic, which shares the bus at power-on.
+            with self.transport.priority():
+                while True:
+                    passes += 1
+                    prepared = self.axes.prepare_serial_bus()
+                    for addr in self.axes.serial_target_addrs():
+                        key = f"0x{addr:02X}"
+                        if key in result:
+                            continue
+                        try:
+                            result[key] = self.axes.poll_serial_addr(
+                                addr, timeout=STARTUP_DISCOVERY_PROBE_TIMEOUT)
+                            errors.pop(key, None)
+                        except RuntimeError as exc:
+                            errors[key] = exc
+                    if not errors or self.reactor.monotonic() >= deadline:
+                        break
         finally:
             self.pin_manager.set_motor_pin_normal()
+        _klog("serial discovery: %d/%d motor(s) in %.2fs, %d pass(es)",
+              len(result), len(result) + len(errors),
+              self.reactor.monotonic() - start, passes)
+        if errors:
+            raise errors[min(errors)]
         faulted = sorted(
             addr for addr, detail in result.items() if detail.get("faulted"))
         warned = sorted(
@@ -3626,6 +3745,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             _klog("startup calibration read failed: %s", joined,
                   level=logging.warning)
             self._startup_gcode_warning(message)
+        suppressed = set(getattr(self, "suppressed_calibration_axes", ()))
+        unsafe_calibration = [
+            e for e in unsafe_calibration if e.get("axis") not in suppressed]
         if unsafe_calibration:
             for message in self._format_unsafe_calibration_warnings(
                     unsafe_calibration):
@@ -3855,10 +3977,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def clear_fault_latches(self, axes=None, data: int = 5,
                             timeout: float = MOTOR_NO_ACK_TIMEOUT):
         axes = self.managed_axes if axes is None else tuple(axes)
-        result = self.axes.clear_fault_latches(
+        # No reply to a clear; keep the cached fault until a query reads clean.
+        return self.axes.clear_fault_latches(
             axes, data=data, timeout=timeout)
-        self._clear_fault_state(tuple(result.keys()))
-        return result
 
     def recover_faults_for_homing_start(self, axes=None,
                                         query_data: int = PROTECTION_QUERY_DATA,
@@ -4067,18 +4188,28 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             _klog(
                 "failed deferred motor_off axes=%s",
                 axes, level=logging.exception)
+        # No reply to a clear, so read back to refresh the cache.
+        protection = None
+        recheck_error = None
+        if axes and not clear_failed:
+            try:
+                protection = self.query_protection_status(
+                    axes=axes, data=PROTECTION_QUERY_DATA,
+                    timeout=MOTOR_COMMAND_TIMEOUT)
+            except Exception as exc:
+                recheck_error = exc
+                if not startup_fault:
+                    _klog(
+                        "fault cleanup recheck failed axes=%s: %r",
+                        axes, exc, level=logging.warning)
         if startup_fault:
             axes_label = self._format_fault_axes(axes)
             if axes and not clear_failed:
-                try:
-                    protection = self.query_protection_status(
-                        axes=axes, data=PROTECTION_QUERY_DATA,
-                        timeout=MOTOR_COMMAND_TIMEOUT)
-                except Exception as exc:
+                if recheck_error is not None:
                     startup_result_ok = False
                     startup_result_msg = (
                         "motor control startup deferred clear could not be verified "
-                        f"axes={axes_label}: {exc!r} | proceeding"
+                        f"axes={axes_label}: {recheck_error!r} | proceeding"
                     )
                 else:
                     persistent = {
@@ -4738,6 +4869,29 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 param, timeout=MOTOR_COMMAND_TIMEOUT)
             self._respond_param_readbacks(gcmd, label, result)
             return result
+        except Exception as exc:
+            raise gcmd.error(str(exc))
+
+    def cmd_MOTOR_SUPPRESS_CALIBRATION_WARNING(self, gcmd):
+        try:
+            axes = self._parse_managed_axis_spec(gcmd.get("AXIS", None))
+            enable = int(str(gcmd.get("ENABLE", "1")).strip())
+            if enable not in (0, 1):
+                raise RuntimeError("ENABLE must be 0 or 1")
+            updated_set = set(getattr(self, "suppressed_calibration_axes", ()))
+            if enable:
+                updated_set.update(axes)
+            else:
+                updated_set.difference_update(axes)
+            updated = tuple(
+                axis for axis in self.managed_axes if axis in updated_set)
+            cfg_value = ", ".join(updated) if updated else "none"
+            self.printer.lookup_object("configfile").set(
+                "motor_control", "suppressed_calibration_axes", cfg_value)
+            self.gcode.run_script_from_command("SAVE_CONFIG RESTART=0")
+            self.suppressed_calibration_axes = updated
+            gcmd.respond_info(
+                "suppressed_calibration_axes: %s" % (cfg_value,))
         except Exception as exc:
             raise gcmd.error(str(exc))
 

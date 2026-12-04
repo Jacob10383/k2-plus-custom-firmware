@@ -1,6 +1,7 @@
 # Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -10,6 +11,32 @@ from contextlib import contextmanager
 PACK_HEAD = 0xF7
 PACK_LEN_MIN = 3          # header/status + func + trailing wire crc
 PACK_LEN_MAX = 255
+# A gate file with no updater running for GATE_STALE_TIME is left behind
+GATE_POLL_TIME = 0.1
+GATE_STALE_TIME = 2.0
+GATE_OWNER = b"motor_updater"
+
+
+def _is_updater(pid):
+    try:
+        with open("/proc/%s/cmdline" % (pid,), "rb") as f:
+            return GATE_OWNER in f.read()
+    except OSError:
+        return False
+
+
+def _updater_running(path):
+    # The updater writes its PID into the gate file; fall back to a scan
+    # while the file is still empty.
+    try:
+        with open(path) as f:
+            pid = f.read().strip()
+    except OSError:
+        pid = ""
+    if pid.isdigit():
+        return _is_updater(pid)
+    return any(_is_updater(name) for name in os.listdir("/proc")
+               if name.isdigit())
 
 
 def _klog(msg, *args, level=logging.info):
@@ -19,7 +46,8 @@ def _klog(msg, *args, level=logging.info):
 class _Serial485Request:
     def __init__(
             self, req_id, request, timeout, attempts, completion,
-            session=None, control=None, priority=False):
+            session=None, control=None, priority=False,
+            expect_response=True):
         self.req_id = req_id
         self.request = request
         self.timeout = timeout
@@ -28,6 +56,8 @@ class _Serial485Request:
         self.session = session
         self.control = control
         self.priority = priority
+        # False: device never replies; timeout is just a settle gap.
+        self.expect_response = expect_response
         self.response = None
         self.error = None
         self.done = threading.Event()
@@ -198,6 +228,8 @@ class Serial_485_Wrapper:
         self._request_thread = None
         self._stop_request_worker = threading.Event()
         self._connect_lock = threading.Lock()
+        # Set when this Klippy instance is done with the port; never reopen
+        self._closed = False
         self._tx_lock = threading.Lock()
         self._request_cond = threading.Condition()
         self._request_queue = deque()
@@ -254,11 +286,43 @@ class Serial_485_Wrapper:
 
     def _handle_connect(self):
         _klog("received klippy:connect")
+        self._bus_gated = True
+        try:
+            self._wait_for_bus_gate()
+        except Exception:
+            _klog("rs485 gate check failed; opening the bus",
+                  level=logging.exception)
+        self._bus_gated = False
         try:
             self._connect()
         except Exception:
             _klog("connect failed during klippy:connect",
                   level=logging.exception)
+
+    def _wait_for_bus_gate(self):
+        # KLIPPY_RS485_GATE names a file that exists while the motor updater
+        # still owns the bus. klipper.service greps this file for that name to
+        # tell whether this Kalico waits on it.
+        path = os.environ.get("KLIPPY_RS485_GATE")
+        if not path or not os.path.exists(path):
+            return
+        reactor = self.reactor
+        start = reactor.monotonic()
+        _klog("rs485 gate: waiting for %s before opening %s",
+              path, self.serial_port)
+        ownerless_since = None
+        while os.path.exists(path):
+            now = reactor.monotonic()
+            if _updater_running(path):
+                ownerless_since = None
+            elif ownerless_since is None:
+                ownerless_since = now
+            elif now - ownerless_since > GATE_STALE_TIME:
+                _klog("rs485 gate: %s left behind with no updater running;"
+                      " opening the bus", path, level=logging.warning)
+                break
+            reactor.pause(now + GATE_POLL_TIME)
+        _klog("rs485 gate: open after %.2fs", reactor.monotonic() - start)
 
     def _handle_disconnect(self):
         self._disconnect("klippy:disconnect")
@@ -271,6 +335,11 @@ class Serial_485_Wrapper:
 
     def _connect(self):
         with self._connect_lock:
+            if self._closed:
+                raise RuntimeError("serial485 transport closed")
+            if getattr(self, "_bus_gated", False):
+                raise RuntimeError(
+                    "serial485 bus is still held by the motor updater")
             if self._connected:
                 return
 
@@ -291,6 +360,8 @@ class Serial_485_Wrapper:
                 xonxoff=False,
                 rtscts=False,
                 dsrdtr=False,
+                # motor_updater checks this lock and leaves the bus alone
+                exclusive=True,
             )
             try:
                 dev.reset_input_buffer()
@@ -352,7 +423,11 @@ class Serial_485_Wrapper:
         self.reactor.register_async_callback(_cb)
 
     def _disconnect(self, reason):
+        final = reason in ("klippy:firmware_restart", "klippy:disconnect")
+        stop_worker = final or reason == "klippy:shutdown"
         with self._connect_lock:
+            if final:
+                self._closed = True
             has_request_worker = (
                 self._request_thread is not None and self._request_thread.is_alive())
             if not self._serial and not self._connected and not has_request_worker:
@@ -384,9 +459,10 @@ class Serial_485_Wrapper:
             self._stats["disconnects"] += 1
             _klog("disconnect complete reason=%s", reason)
 
-            if reason in ("klippy:shutdown", "klippy:firmware_restart"):
-                self._stop_request_worker_thread(
-                    RuntimeError("serial485 transport disconnected"))
+        # Outside the lock, so a worker waiting on it can finish
+        if stop_worker:
+            self._stop_request_worker_thread(
+                RuntimeError("serial485 transport disconnected"))
 
     def _ensure_connected(self):
         if not self._connected or self._serial is None:
@@ -558,7 +634,8 @@ class Serial_485_Wrapper:
             return False
         return True
 
-    def _wait_for_response(self, request_addr, request_func, timeout):
+    def _wait_for_response(
+            self, request_addr, request_func, timeout, count_timeout=True):
         deadline = time.monotonic() + timeout
         with self._rx_cond:
             while True:
@@ -584,7 +661,8 @@ class Serial_485_Wrapper:
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
-                    self._stats["timeouts"] += 1
+                    if count_timeout:
+                        self._stats["timeouts"] += 1
                     return None
                 self._rx_cond.wait(timeout=remaining)
 
@@ -627,14 +705,16 @@ class Serial_485_Wrapper:
         queue.insert(index, pending)
 
     def _submit_request(
-            self, request, timeout, attempts, session=None, control=None):
+            self, request, timeout, attempts, session=None, control=None,
+            expect_response=True):
         if self.printer.is_shutdown():
             raise RuntimeError("serial485 transport unavailable after shutdown")
         self._ensure_request_worker()
         pending = _Serial485Request(
             self._next_request_id(), request, timeout, attempts,
             self.reactor.completion(), session=session, control=control,
-            priority=self._caller() in self._priority_callers)
+            priority=self._caller() in self._priority_callers,
+            expect_response=expect_response)
         with self._request_cond:
             self._enqueue(pending)
             self._request_cond.notify()
@@ -747,8 +827,9 @@ class Serial_485_Wrapper:
                     raise
 
                 response = self._wait_for_response(
-                    request["addr"], request["func"], pending.timeout)
-                if response is not None:
+                    request["addr"], request["func"], pending.timeout,
+                    count_timeout=pending.expect_response)
+                if response is not None or not pending.expect_response:
                     pending.response = response
                     return
 
@@ -783,6 +864,13 @@ class Serial_485_Wrapper:
     def cmd_send_data_with_response(self, data, timeout=1.0, attempts=1):
         return self._send_data_with_response(data, timeout, attempts)
 
+    def cmd_send_data_no_response(self, data, settle=0.05):
+        """Send once, hold the bus `settle` s; silence isn't a timeout."""
+        request = self._prepare_request(data)
+        pending = self._submit_request(
+            request, float(settle), 1, expect_response=False)
+        return self._await_request_completion(pending)
+
     def request_session(self):
         return _Serial485Session(self)
 
@@ -804,6 +892,9 @@ class Serial_485_Wrapper:
             f"unmatched={self._stats['rx_unmatched']}"
         )
         return (False, msg)
+
+    def is_connected(self):
+        return bool(self._connected)
 
     def _status_fields(self):
         with self._rx_cond:

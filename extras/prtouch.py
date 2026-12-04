@@ -4,7 +4,6 @@
 import logging
 import random
 from statistics import median
-from types import SimpleNamespace
 
 from . import probe
 
@@ -176,7 +175,7 @@ class PRTouchEndstopWrapper:
             self.z_position = pconfig.getfloat(
                 'minimum_z_position', 0., note_valid=False)
 
-        # Set by load_config when register_as_probe is true.
+        # Set by load_config. Named-only when register_as_probe is false.
         self._printer_probe = None
 
         self.pres_cs_pins = []
@@ -246,21 +245,10 @@ class PRTouchEndstopWrapper:
             'PRTOUCH_SCAN_CALIBRATE', self.cmd_PRTOUCH_SCAN_CALIBRATE,
             desc=self.cmd_PRTOUCH_SCAN_CALIBRATE_help)
         self.gcode.register_command(
-            'PRTOUCH_AXIS_TWIST_COMPENSATION',
-            self.cmd_PRTOUCH_AXIS_TWIST_COMPENSATION,
-            desc=self.cmd_PRTOUCH_AXIS_TWIST_COMPENSATION_help)
-        self.gcode.register_command(
             'PRTOUCH_SCRUB', self.cmd_PRTOUCH_SCRUB,
             desc=self.cmd_PRTOUCH_SCRUB_help)
 
         if not self.register_as_probe:
-            # Alternate chip so carto (or another probe) can own "probe".
-            self.ppins.register_chip('prtouch', self)
-            # PrinterProbe normally arms via these; wire them ourselves.
-            self.printer.register_event_handler(
-                'homing:homing_move_begin', self._handle_homing_move_begin)
-            self.printer.register_event_handler(
-                'homing:homing_move_end', self._handle_homing_move_end)
             self.printer.register_event_handler(
                 'gcode:command_error', self._handle_command_error)
 
@@ -380,15 +368,6 @@ class PRTouchEndstopWrapper:
 
     def get_position_endstop(self):
         return self.position_endstop
-
-    def setup_pin(self, pin_type, pin_params):
-        if pin_type != 'endstop' or pin_params['pin'] != 'z_virtual_endstop':
-            raise self.config.error(
-                "prtouch virtual endstop only useful as endstop pin")
-        if pin_params['invert'] or pin_params['pullup']:
-            raise self.config.error(
-                "Can not pullup/invert prtouch virtual endstop")
-        return self
 
     def get_status(self, eventtime=None):
         last = self._last_ack
@@ -641,14 +620,6 @@ class PRTouchEndstopWrapper:
         if self._armed:
             self._disarm()
 
-    def _handle_homing_move_begin(self, hmove):
-        if self in hmove.get_mcu_endstops():
-            self.probe_prepare(hmove)
-
-    def _handle_homing_move_end(self, hmove):
-        if self in hmove.get_mcu_endstops():
-            self.probe_finish(hmove)
-
     def _handle_command_error(self):
         try:
             self.multi_probe_end()
@@ -666,7 +637,7 @@ class PRTouchEndstopWrapper:
                 self._last_probe_no_trigger = False
                 self._last_probe_cleanup_ok = False
                 try:
-                    return homing.probing_move(self, pos, speed)
+                    return homing.probing_move(self, pos, speed, gcmd)
                 except self.printer.command_error as error:
                     if (
                             str(error)
@@ -694,7 +665,7 @@ class PRTouchEndstopWrapper:
 
     def _probe_one(self, gcmd):
         """Single touch sample."""
-        if self._printer_probe is not None:
+        if self.register_as_probe:
             return self._printer_probe.run_probe(gcmd)
         toolhead = self.printer.lookup_object('toolhead')
         curtime = self.reactor.monotonic()
@@ -807,9 +778,6 @@ class PRTouchEndstopWrapper:
         "Calibrate Cartographer scan model using prtouch for nozzle Z=0. "
         "Requires cartographer. Optional MODEL=default.")
 
-    cmd_PRTOUCH_AXIS_TWIST_COMPENSATION_help = (
-        "Calibrate axis twist using Cartographer scans and prtouch contacts.")
-
     def _get_extruder_temp(self):
         pheaters = self.printer.lookup_object('heaters')
         heater = pheaters.lookup_heater('extruder')
@@ -839,30 +807,6 @@ class PRTouchEndstopWrapper:
             % (self.position_endstop, trigger_z, _sample_range(best)))
         macro._calibrate(model)
         self.gcode.run_script_from_command('SAVE_CONFIG RESTART=0')
-
-    def cmd_PRTOUCH_AXIS_TWIST_COMPENSATION(self, gcmd):
-        macro = self._lookup_carto_macro(
-            'AxisTwistCompensationMacro', 'run', 'probe')
-        if macro is None:
-            raise gcmd.error(
-                "prtouch: cartographer AxisTwistCompensationMacro not loaded")
-        original_probe = macro.probe
-
-        def prtouch_contact():
-            trigger_z, _collected, _best = self._multi_sample_probe_z(gcmd)
-            self._retract_home_sample(gcmd)
-            return trigger_z - self.position_endstop
-
-        macro.probe = SimpleNamespace(
-            touch=original_probe.touch,
-            perform_scan=original_probe.perform_scan,
-            perform_touch=prtouch_contact)
-        try:
-            macro.run(gcmd)
-        except (RuntimeError, ValueError) as error:
-            raise gcmd.error(str(error)) from error
-        finally:
-            macro.probe = original_probe
 
     def cmd_PRTOUCH_HOME(self, gcmd):
         toolhead = self.printer.lookup_object('toolhead')
@@ -1067,12 +1011,8 @@ class PRTouchEndstopWrapper:
                 "passes=%d shorten=%.4fmm"
                 % (tab_detected, deflection, depth, passes, shortened))
         except self.printer.command_error as error:
-            if self._printer_probe is not None:
-                try:
-                    self._printer_probe.multi_probe_end()
-                finally:
-                    self._printer_probe.retry_session.end()
-            else:
+            # run_probe closes its own session when PRTouch owns the probe.
+            if not self.register_as_probe:
                 self.multi_probe_end()
             homed = toolhead.get_status(
                 self.reactor.monotonic())['homed_axes']
@@ -1089,8 +1029,7 @@ class PRTouchEndstopWrapper:
 
 def load_config(config):
     prtouch = PRTouchEndstopWrapper(config)
-    if prtouch.register_as_probe:
-        # PrinterProbe registers itself as "probe" via ProbeList.
-        pprobe = _PRTouchPrinterProbe(config, prtouch)
-        prtouch._printer_probe = pprobe
+    # Registers the "prtouch" chip and probe; also "probe" when
+    # register_as_probe is true.
+    prtouch._printer_probe = _PRTouchPrinterProbe(config, prtouch)
     return prtouch

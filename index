@@ -4,21 +4,21 @@
     "size": 54932
   },
   "extras": {
-    "manifest_sha256": "a83f72d91c90d661d503d7836e05b1d7feabcee74b54ce1878aaf13c44910a88",
-    "manifest_size": 3647
+    "manifest_sha256": "6f7d0d713d116b43154d75d045b27f58b0e8fa60df66feabd823d9ffc05b27fb",
+    "manifest_size": 3648
   },
   "format": "k2-release-index-v1",
   "kernel": {
-    "sha256": "4cb0f348f6e9a646e425fb150d52f41dad0a55da0bf7dc032eb8e142cf850da8",
+    "sha256": "3c388c60bb06f70c4a5b955658abf2fb2862cd4ba7a8d28d1eee860b9474816f",
     "size": 16777216
   },
   "rootfs": {
-    "sha256": "8afb2b6aab5c42fcf53c976e9f4f739aa6cd4afb84aee67af229e24a14794616",
+    "sha256": "d27408ffac139ef32d182af4d21ba236c017c6f6c2f2b4c19b4c24ac389feb88",
     "size": 314572800
   },
   "swap": {
-    "sha256": "a80f6534130fc7bd2bc6e50b5603b23e792c5c5e4d2130798d24a6c72b456c2c",
-    "size": 32719
+    "sha256": "10d138c359c92961c845c8a504cdc74d0c4347ae4be72f786e3c04d44bc5851c",
+    "size": 40039
   },
   "version": "6.18"
 }

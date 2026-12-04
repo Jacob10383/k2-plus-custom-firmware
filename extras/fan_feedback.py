@@ -174,9 +174,13 @@ class FanFeedback:
                     % (name, stalled)
                 )
                 try:
-                    self.gcode.run_script_from_command("M141 S0")
+                    # Poll timer: no G-code lock, so set the target directly.
+                    self.printer.lookup_object("heaters").lookup_heater(
+                        "chamber_heater").set_temp(0.)
                 except Exception:
-                    pass
+                    _klog(
+                        "failed to turn off chamber heater",
+                        level=logging.exception)
                 self.printer.invoke_shutdown(
                     "fan_feedback: %s stalled — chamber heater emergency stop" % name
                 )
