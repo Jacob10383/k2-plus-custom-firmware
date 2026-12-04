@@ -229,6 +229,7 @@ parameter overrides, calibration, and motor fault reporting.
 motor_axes: x, y, z, z1     # Motion axes that have these motors; must include x and y; K2 Pro: x, y
 cut_pos_offset: 0.4         # Added to measured cutter hit when saving cut_pos_x
 mcu_temperature_sensors: x, y, z, z1, e # Motors shown as motor_<axis>_MCU temperature sensors; none disables; K2 Pro: x, y, e
+suppressed_calibration_axes: none # Motors with no startup "not calibrated" warning; set by MOTOR_SUPPRESS_CALIBRATION_WARNING
 
 x_param_stall_pos_err_rad: 0.007
 y_param_stall_pos_err_rad: 0.007

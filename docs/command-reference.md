@@ -68,6 +68,7 @@ one run.
 | `MOTOR_QUERY_FAULTS` | Queries live fault, warning, and status codes for every motor. |
 | `MOTOR_CFG_OVERRIDE_STATUS [AXIS=XYZZ1E] [DETAIL=raw]` | Compares active config overrides with current board values. |
 | `MOTOR_RETRY_STARTUP` | Re-runs motor-control startup. |
+| `MOTOR_SUPPRESS_CALIBRATION_WARNING AXIS=<axes> [ENABLE=0\|1]` | Stops the startup "not calibrated" warning for those motors, or brings it back with `ENABLE=0`. Saves to `[motor_control]`. |
 | `MOTOR_CONTROL AXIS=<axis> [OP=query\|disable]` | Debug command: reports whether one motor's drive is on, or switches it off with `OP=disable`. Klipper still treats a switched-off motor as on and its axis as homed: run `M84`, then home, before moving it. |
 | `MOTOR_READ_PARAM PARAM=<config-key>` | Reads a motor parameter's runtime and flash values. |
 | `MOTOR_FLASH_PARAM PARAM=<config-key> [VALUE=] [COMMIT=1]` | Reads or changes a motor parameter; `COMMIT=1` writes motor-board flash. |
