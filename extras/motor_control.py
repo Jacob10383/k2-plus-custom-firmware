@@ -113,7 +113,8 @@ class MotorCutCalibrationHelper:
                     if current_x <= (cfg["check_cut_pos_x_max"] + CUT_CAL_EPSILON):
                         latch = self.replacement.consume_cut_position_latch()
                         if latch["latched"]:
-                            if not sensor_seen and not warned_stall_without_sensor:
+                            if (box.cut_sensor != "disabled" and not sensor_seen
+                                    and not warned_stall_without_sensor):
                                 self._respond(
                                     "Cut calibration warning: motor stall detected before cut sensor trigger")
                                 warned_stall_without_sensor = True

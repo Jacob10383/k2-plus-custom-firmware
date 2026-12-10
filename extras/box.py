@@ -596,6 +596,9 @@ class Box:
         self.pre_cut_cal_x = config.getfloat("pre_cut_cal_pos_x", -5.0)
         self.cut_check_max_x = config.getfloat("check_cut_pos_x_max", -5.5)
         self.cut_check_min_x = config.getfloat("check_cut_pos_x_min", -9.5)
+        # disabled: never read the cutter sensor; every cut counts as a success.
+        self.cut_sensor = config.getchoice(
+            "cut_sensor", ["normal", "inverted", "disabled"], "normal")
         self.clog_detection = config.getboolean("clog_detection", True)
         # Below one refill chunk, normal buffer draw would read as a clog.
         self.clog_extruder_length = config.getfloat(
@@ -663,7 +666,10 @@ class Box:
         pins.allow_multi_use_pin("nozzle_mcu:PB9")
         buttons = self.printer.load_object(config, "buttons")
         self.cut_sensor_state = False
-        buttons.register_buttons(["!nozzle_mcu:PB9"], self._cut_sensor_callback)
+        pin = "nozzle_mcu:PB9"
+        if self.cut_sensor != "inverted":
+            pin = "!" + pin
+        buttons.register_buttons([pin], self._cut_sensor_callback)
 
         self.address_manager = AutoAddressManager(self.box_count, self.store.known_addresses)
         self.change_engine = BoxChangeEngine(self, config)
@@ -1402,7 +1408,7 @@ class Box:
         self.cut_x = float(value)
 
     def get_cut_sensor_state(self):
-        return bool(self.cut_sensor_state)
+        return bool(self.cut_sensor_state) or self.cut_sensor == "disabled"
 
     def _runout_status(self, physical_slots, snap):
         source = self.runout_origin if self.runout_active else snap.loaded_slot
@@ -2504,9 +2510,10 @@ class Box:
             if live.conflict:
                 self._info(gcmd, "conflict lanes=0x%04x: %s" % (
                     live.loaded_mask, live.conflict))
-            self._info(gcmd, "sensor=%s sensor_error=%s cut_sensor=%s" % (
+            self._info(gcmd, "sensor=%s sensor_error=%s cut_sensor=%s (%s%s)" % (
                 live.filament_detected, live.filament_sensor_error,
-                self.get_cut_sensor_state()))
+                bool(self.cut_sensor_state), self.cut_sensor,
+                ", reported as standby" if self.cut_sensor == "disabled" else ""))
             self._info(gcmd, "status=%s state=%s temp=%sC humidity=%s%%" % (
                 box_protocol.status_name(live.status_code),
                 box_protocol.state_name(live.state_code), live.temp_c,

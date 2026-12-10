@@ -3,6 +3,7 @@
 # Automatic K2 Plus belt tension modules
 
 
+import logging
 from statistics import median
 
 from extras.serial_485 import build_485_body
@@ -14,6 +15,8 @@ MODULE_ALIASES = {"x": "x", "y": "y", "mdlx": "x", "mdly": "y"}
 UNINITIALIZED_WORD = b"\xff\xff\xff\xff"
 FLASH_WORDS = 3
 MAX_MOVE_UNITS = 0xFFFE
+# 10 kHz step timer: (1 << 16) / 500 ticks per unit.
+MIN_MOVE_SECONDS_PER_UNIT = 0.0131072
 RECOMMENDED_CALIBRATION_ADC_SPAN = 100000
 SETTLE_CENTER = 175.0
 SETTLE_ENVELOPE = 350.0
@@ -138,7 +141,13 @@ class BeltMdl:
         self.relax_time = config.getfloat(
             "relax_time", 0.25, minval=0.0)
         self.move_seconds_per_unit = config.getfloat(
-            "move_seconds_per_unit", 0.007, minval=0.0065536)
+            "move_seconds_per_unit", 0.0135, minval=0.0065536)
+        if self.move_seconds_per_unit < MIN_MOVE_SECONDS_PER_UNIT:
+            logging.warning(
+                "belt_mdl %s: clamping move_seconds_per_unit=%.7f to %.7f",
+                self.axis, self.move_seconds_per_unit,
+                MIN_MOVE_SECONDS_PER_UNIT)
+            self.move_seconds_per_unit = MIN_MOVE_SECONDS_PER_UNIT
         self.post_move_settle = config.getfloat(
             "post_move_settle", 0.15, minval=0.0)
         self.adc_samples = config.getint(

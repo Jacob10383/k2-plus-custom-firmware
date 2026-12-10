@@ -726,14 +726,14 @@ class PRTouchEndstopWrapper:
                 % (samples, sample_range, max_samples))
         return float(median(best)), collected, best
 
-    def _seed_z_homed_if_needed(self, toolhead):
+    def _seed_z_homed_if_needed(self, toolhead, headroom=0.):
         curtime = self.reactor.monotonic()
         if 'z' in toolhead.get_status(curtime)['homed_axes']:
             return False
         zconfig = self.config.getsection('stepper_z')
         z_max = zconfig.getfloat('position_max')
         pos = toolhead.get_position()
-        pos[2] = z_max - 10.
+        pos[2] = z_max - headroom
         toolhead.set_position(pos, homing_axes='z')
         return True
 
@@ -790,17 +790,45 @@ class PRTouchEndstopWrapper:
             raise gcmd.error(
                 "prtouch: cartographer ScanCalibrateMacro not loaded")
         toolhead = self.printer.lookup_object('toolhead')
-        curtime = self.reactor.monotonic()
-        homed = toolhead.get_status(curtime)['homed_axes']
-        if 'x' not in homed or 'y' not in homed:
-            raise gcmd.error(
-                "prtouch: must home X/Y before PRTOUCH_SCAN_CALIBRATE")
         model = gcmd.get('MODEL', 'default').strip().lower()
         zrp = macro._config.bed_mesh.zero_reference_position
-        travel = macro._config.general.travel_speed
-        toolhead.manual_move([zrp[0], zrp[1], None], travel)
-        toolhead.wait_moves()
-        trigger_z, best = self._establish_nozzle_z_zero(gcmd)
+        homed = toolhead.get_status(self.reactor.monotonic())['homed_axes']
+        z_align = (
+            self.printer.lookup_object('z_align', None)
+            if 'z' not in homed else None)
+        missing_xy = [a for a in ('X', 'Y') if a.lower() not in homed]
+        try:
+            if z_align is not None:
+                z_align.start_prepare()
+            elif 'z' in homed:
+                pos = toolhead.get_position()
+                if pos[2] < self.sample_retract_dist:
+                    toolhead.manual_move(
+                        [None, None, self.sample_retract_dist], self.lift_speed)
+                    toolhead.wait_moves()
+            if missing_xy:
+                self.gcode.run_script_from_command(
+                    'G28 ' + ' '.join(missing_xy))
+            if z_align is not None:
+                z_align.wait_prepare_complete()
+            toolhead.manual_move(
+                [zrp[0], zrp[1], None], self.home_travel_speed)
+            toolhead.wait_moves()
+            if z_align is not None:
+                z_align.perform_unmonitored_rise(gcmd=gcmd)
+            trigger_z, best = self._establish_nozzle_z_zero(gcmd)
+        except Exception as err:
+            if z_align is not None:
+                z_align.abort_internal('prtouch: scan calibrate aborted')
+                z_align.invalidate_homing_state()
+                toolhead.get_kinematics().clear_homing_state('z')
+            homing = self.printer.lookup_object('homing', None)
+            if homing is not None and homing.is_homing_session_aborted():
+                homing.request_homing_abort(
+                    homing.motor_fault_abort_reason or str(err),
+                    abort_z_align=False)
+                homing.end_homing_session()
+            raise
         gcmd.respond_info(
             "prtouch: nozzle Z=%.4f (median=%.4f range=%.4f); "
             "running carto scan calibrate"
@@ -834,7 +862,7 @@ class PRTouchEndstopWrapper:
         z_was_unhomed = 'z' not in homed
         try:
             if z_was_unhomed:
-                self._seed_z_homed_if_needed(toolhead)
+                self._seed_z_homed_if_needed(toolhead, headroom=z_hop)
 
             pos = toolhead.get_position()
             toolhead.manual_move(

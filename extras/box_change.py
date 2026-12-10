@@ -32,8 +32,6 @@ MAX_HANDOFF_RETRACT_MM = 2.5
 LOOSE_TEMP_FLOOR = 5.0
 # Cooling after a hotter purge may stop this far above the target.
 COOLDOWN_SLACK = 5.0
-# Refills a nozzle that cooled after a hotter purge, or sat during a pause.
-REPRIME_MM = 10.0
 # The CFS answers nothing while it pulls the path back, so its progress is
 # estimated at the hub's measured pull speed and never shown as finished.
 UNLOAD_ESTIMATE_RATE = 110.0
@@ -262,7 +260,7 @@ class BoxChangeEngine:
         self.print_prime_speed = config.getfloat(
             "print_prime_speed", 15.0, above=0.0)
         self.print_prime_length = config.getfloat(
-            "print_prime_length", 20.0, minval=0.0)
+            "print_prime_length", 15.0, minval=0.0)
         self.fallback_purge_length = config.getfloat(
             "fallback_purge_length", 100.0, minval=0.0)
         self.default_temp = config.getint("default_temp", 220, minval=170, maxval=350)
@@ -942,7 +940,8 @@ class BoxChangeEngine:
         # The new filament may need it hotter than the unload did, or the
         # nozzle may be cold with nothing to unload.
         source = loaded if self.box.is_valid_slot(loaded) else request.source
-        load_temperature = self._purge_temperature(source, target)
+        purging = self._purge_plan(source, target, True)[0] > 0.0
+        load_temperature = self._flush_temperature(source, target)
         if "heat" in steps:
             load_heat = (load_temperature
                          > self._purge_temperature(source, None)
@@ -957,13 +956,16 @@ class BoxChangeEngine:
                     load_heat = False
                 steps.append("insert")
             steps.append("load")
-        if request.flush and load_heat:
-            # It heats while the CFS feeds; the purge waits for it.
-            steps.append("heat")
         if request.flush:
-            steps.append("purge")
-        if request.print_context and request.flush and request.kind != "runout":
-            steps.append("temperature")
+            if request.print_context and request.kind != "runout" and not purging:
+                steps += ["temperature", "purge"]
+            else:
+                if load_heat:
+                    # It heats while the CFS feeds; the purge waits for it.
+                    steps.append("heat")
+                steps.append("purge")
+                if request.print_context and request.kind != "runout":
+                    steps.append("temperature")
         if request.print_context and not self._is_print_paused():
             steps.append("return")
         return steps
@@ -1069,7 +1071,6 @@ class BoxChangeEngine:
         # Whatever the recovery says, nothing feeds while the path is unknown.
         self._refuse_path_conflict(gcmd)
         retried = self.pending
-        prepared_earlier = self.resume_prepared
         self.resume_prepared = False
         self.resume_check(gcmd, retry=True)
         self._refuse_path_conflict(gcmd)
@@ -1093,9 +1094,6 @@ class BoxChangeEngine:
         # Primed by this RESUME's own retry, at this temperature: just go.
         fresh = (self.resume_prepared and not feed_pending
                  and self.last_settled_temperature == temperature)
-        # Primed earlier in the pause: it has oozed and cooled since.
-        prime_length = (REPRIME_MM if prepared_earlier and not feed_pending
-                        else None)
         handoff = None if retried is None else retried.handoff_retract
         self._op_start(
             "resume", None, slot,
@@ -1116,7 +1114,7 @@ class BoxChangeEngine:
                     gcmd, slot, slot, allow_purge=False,
                     prime_reason="resume", prepared_temperature=temperature,
                     fault_generation=generation, force_prime=True,
-                    prime_length=prime_length, handoff=handoff)
+                    handoff=handoff)
             self._wait_for_temperature(
                 max(temperature - LOOSE_TEMP_FLOOR, self._min_extrude_temp()),
                 None, generation)
@@ -1335,27 +1333,33 @@ class BoxChangeEngine:
             # The purge's fan guard stays open until the final temperature
             # wait, so the last snap's fan runs straight into a cooldown.
             with ExitStack() as purge_fan:
-                prepared = self._prepare_filament(
-                    gcmd, source, target,
-                    prepared_temperature=prepared_temperature,
-                    fault_generation=fault_generation, request=request,
-                    purge_fan=purge_fan if request.print_context else None,
-                    handoff=request.handoff_retract)
-                request.prepared_filament = bool(
-                    request.prepared_filament or prepared)
-                request.flush_done = True
+                purging = self._purge_plan(source, target, True)[0] > 0.0
+                prepared = False
+                if purging or not request.print_context:
+                    prepared = self._prepare_filament(
+                        gcmd, source, target,
+                        prepared_temperature=prepared_temperature,
+                        fault_generation=fault_generation, request=request,
+                        purge_fan=purge_fan if request.print_context else None,
+                        handoff=request.handoff_retract)
+                    request.prepared_filament = bool(
+                        request.prepared_filament or prepared)
+                    request.flush_done = True
                 if request.print_context:
-                    self.prepared_epoch = self._print_epoch()
                     request.last_step = "final_temperature"
                     self._wait_for_final_temperature(
                         gcmd, target, fault_generation, request,
                         purge_fan=purge_fan,
                         purge_temperature=(self.last_prepare_temperature
-                                           if prepared else None))
+                                           if prepared else None),
+                        prime=not purging)
+                    request.flush_done = True
+                    self.prepared_epoch = self._print_epoch()
         elif (request.flush and request.flush_done and request.print_context
               and request.last_step == "final_temperature"):
             self._wait_for_final_temperature(
                 gcmd, target, fault_generation, request)
+            self.prepared_epoch = self._print_epoch()
         return False
 
     def _execute_runout(self, gcmd, request, live, fault_generation):
@@ -1646,6 +1650,11 @@ class BoxChangeEngine:
     # Flush and temperature policy
     # ------------------------------------------------------------------
 
+    def _flush_temperature(self, source, target):
+        if self._purge_plan(source, target, True)[0] <= 0.0:
+            return self._effective_temp(target)
+        return self._purge_temperature(source, target)
+
     def _purge_temperature(self, source, target):
         source_temp = (
             self._effective_temp(source, source=True)
@@ -1656,11 +1665,11 @@ class BoxChangeEngine:
         target_temp = (
             self._effective_temp(target)
             if self.box.is_valid_slot(target) else None)
-        if target_temp is None and source_temp is None:
-            target_temp = source_temp = self.default_temp
-        return max(
-            value for value in (source_temp, target_temp)
-            if value is not None)
+        if target_temp is None:
+            return self.default_temp if source_temp is None else source_temp
+        if source_temp is None or source_temp <= target_temp + COOLDOWN_SLACK:
+            return target_temp
+        return source_temp
 
     def _start_heat_home_and_wait(
             self, gcmd, temperature, fault_generation, request=None):
@@ -1689,7 +1698,7 @@ class BoxChangeEngine:
     def _prepare_hotend(
             self, source, target, fault_generation, request,
             temperature_source=None):
-        temperature = self._purge_temperature(
+        temperature = self._flush_temperature(
             source if temperature_source is None else temperature_source,
             target)
         self._start_heat(temperature)
@@ -1702,7 +1711,7 @@ class BoxChangeEngine:
         """A tag read during the load can make the target need more heat."""
         if prepared is None:
             return None
-        temperature = self._purge_temperature(source, target)
+        temperature = self._flush_temperature(source, target)
         if temperature <= prepared:
             return prepared
         self._start_heat(temperature)
@@ -1712,7 +1721,7 @@ class BoxChangeEngine:
             self, gcmd, source, target, temperature_source=None,
             allow_purge=True, prime_reason=None, prepared_temperature=None,
             fault_generation=None, request=None, force_prime=False,
-            purge_fan=None, prime_length=None, handoff=None):
+            purge_fan=None, handoff=None):
         """purge_fan (an ExitStack) keeps the last snap's fan on until it
         closes. handoff: retract that much and leave it to the file."""
         if fault_generation is None:
@@ -1726,8 +1735,7 @@ class BoxChangeEngine:
         print_start = self._print_needs_prime()
         if purge <= 0.0 and (
                 feed > 0.0 or force_prime or print_start):
-            prime = (self.print_prime_length if prime_length is None
-                     else prime_length)
+            prime = self.print_prime_length
             if prime_reason is None and print_start:
                 prime_reason = "print start"
 
@@ -1735,9 +1743,11 @@ class BoxChangeEngine:
             return False
         temperature = prepared_temperature
         if temperature is None:
-            temperature = self._purge_temperature(
-                source if temperature_source is None else temperature_source,
-                target)
+            temperature = (
+                self._purge_temperature(
+                    source if temperature_source is None else temperature_source,
+                    target)
+                if purge > 0.0 else self._effective_temp(target))
             self._move_to_wastebin(request)
             self._check_abort(fault_generation)
             self._start_heat(temperature)
@@ -1857,14 +1867,15 @@ class BoxChangeEngine:
 
     def _wait_for_final_temperature(self, gcmd, target, fault_generation,
                                     request, purge_fan=None,
-                                    purge_temperature=None):
+                                    purge_temperature=None, prime=False):
         """Settle at the print temperature with little time after the last
-        extrusion. purge_temperature None: a retry, RESUME primes."""
+        extrusion. prime=False on a retry: RESUME primes instead."""
         final = self._effective_temp(target)
         request.settled_temperature = final
         self._op_step("temperature", temperature=final)
-        if purge_temperature is not None and purge_temperature <= final:
-            # Purged at the print temperature: nothing to wait for.
+        if (purge_temperature is not None
+                and purge_temperature <= final + COOLDOWN_SLACK):
+            # Purged near the print temperature: nothing to wait for.
             if purge_fan is not None:
                 purge_fan.close()
             self.gcode.run_script_from_command("M104 S%d" % final)
@@ -1872,17 +1883,22 @@ class BoxChangeEngine:
                 max(final - LOOSE_TEMP_FLOOR, self._min_extrude_temp()),
                 None, fault_generation)
             return
+        will_prime = prime or purge_temperature is not None
+        if will_prime:
+            self._move_to_wastebin(request)
         self._wait_for_temperature_target(
             final, fault_generation, purge_fan,
-            slack_above=COOLDOWN_SLACK if purge_temperature else TEMP_TOLERANCE)
-        if purge_temperature is not None:
-            # The nozzle drained while it cooled: refill it at temperature.
-            self._prepare_filament(
+            slack_above=COOLDOWN_SLACK if will_prime else TEMP_TOLERANCE)
+        if will_prime:
+            prepared = self._prepare_filament(
                 gcmd, target, target, allow_purge=False,
-                prime_reason="after cooling", prepared_temperature=final,
-                fault_generation=fault_generation, request=request,
-                force_prime=True, prime_length=REPRIME_MM,
+                prime_reason=("after cooling"
+                              if purge_temperature is not None else None),
+                prepared_temperature=final, fault_generation=fault_generation,
+                request=request, force_prime=True,
                 handoff=request.handoff_retract)
+            request.prepared_filament = bool(
+                request.prepared_filament or prepared)
         self._check_abort(fault_generation)
 
     def _wait_for_temperature_target(self, final, fault_generation,
