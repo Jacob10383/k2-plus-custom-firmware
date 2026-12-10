@@ -139,6 +139,7 @@ cut_accel: 6000.0           # Toolhead accel for cutter strokes, mm/s2
 pre_cut_cal_pos_x: -5.0     # Starting X position for cut-position calibration
 check_cut_pos_x_max: -5.5   # Highest accepted X hit during cutter check/calibration; K2 Pro: -6.5
 check_cut_pos_x_min: -9.5   # Lowest accepted X hit during cutter check/calibration; K2 Pro: -10
+cut_sensor: normal          # Cutter sensor: normal, inverted (reversed polarity), or disabled (cut once, assume it worked)
 clean_pad_left_x: 154.0     # Silicone pad left X edge; K2 Pro: 153
 clean_pad_right_x: 166.0    # Silicone pad right X edge; K2 Pro: 163
 clean_pad_front_y: 367.0    # Silicone pad front Y edge; K2 Pro: 320
