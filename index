@@ -13,7 +13,7 @@
     "size": 16777216
   },
   "rootfs": {
-    "sha256": "70268c0f5bf33140806f057b2d96b4da7965fb5524d8126d3b72ee9dbae43f27",
+    "sha256": "10edb173d8a0689f97b2e84b192d6d3f45c17049a411c02447cd420a8b0de594",
     "size": 314572800
   },
   "swap": {
