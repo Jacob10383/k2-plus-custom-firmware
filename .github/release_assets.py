@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build the GitHub release that install.py and bootstrap --update download.
 
-The release holds rootfs.ext2, kernel.img, swap, bootstrap and install.py.
+The release holds rootfs.sqsh, kernel.img, swap, bootstrap and install.py.
 `index` (written by release.py) pins the SHA-256 and size of the first four.
 rootfs and kernel come from R2 by SHA, not from Git LFS, which bills bandwidth.
-The tag is a hash of all five files, so it names the release's content.
+The tag is the release date plus a short hash of all five files.
 
   release_assets.py tag REPO          print the tag for a checkout
   release_assets.py collect REPO OUT  fetch and verify the files into OUT,
@@ -13,6 +13,7 @@ The tag is a hash of all five files, so it names the release's content.
 
 import hashlib
 import json
+import re
 import shutil
 import sys
 import urllib.request
@@ -21,13 +22,17 @@ from pathlib import Path
 R2_BASE_URL = "https://firmware.jacobean.xyz"
 # Release file -> its entry in index; None when the file is taken as committed.
 FILES = {
-    "rootfs.ext2": "rootfs",
+    "rootfs.sqsh": "rootfs",
     "kernel.img": "kernel",
     "swap": "swap",
     "bootstrap": "bootstrap",
     "install.py": None,
 }
-FROM_R2 = {"rootfs.ext2", "kernel.img"}
+FROM_R2 = {"rootfs.sqsh", "kernel.img"}
+EXPECTED_MAGIC = {
+    "rootfs.sqsh": b"hsqs",
+    "kernel.img": b"ANDROID!",
+}
 
 
 def sha256(path: Path) -> str:
@@ -60,7 +65,8 @@ def check(path: Path, name: str, index: dict) -> None:
         )
 
 
-def release_tag(repo: Path) -> str:
+def release_info(repo: Path) -> tuple[str, str]:
+    """Return (tag, title): CalVer + 6-char content hash tag and date-only title."""
     index = load_index(repo)
     digests = {}
     for name, key in FILES.items():
@@ -71,12 +77,19 @@ def release_tag(repo: Path) -> str:
                 check(repo / name, name, index)
             digests[name] = sha256(repo / name)
     content = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
-    return f"{index['version']}-{content[:12]}"
+    release_date = index.get("release_date")
+    if not isinstance(release_date, str) or not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", release_date):
+        raise SystemExit(f"index has missing or invalid release_date: {release_date!r}")
+    return f"{release_date}-{content[:6]}", release_date
 
 
-def collect(repo: Path, out: Path) -> str:
+def release_tag(repo: Path) -> str:
+    return release_info(repo)[0]
+
+
+def collect(repo: Path, out: Path) -> tuple[str, str]:
     index = load_index(repo)
-    tag = release_tag(repo)
+    tag, title = release_info(repo)
     out.mkdir(parents=True, exist_ok=True)
     for name in FILES:
         dest = out / name
@@ -86,10 +99,16 @@ def collect(repo: Path, out: Path) -> str:
             with urllib.request.urlopen(url, timeout=300) as response, dest.open("wb") as handle:
                 shutil.copyfileobj(response, handle)
             check(dest, name, index)
+            expected_magic = EXPECTED_MAGIC.get(name)
+            if expected_magic is not None:
+                with dest.open("rb") as handle:
+                    actual_magic = handle.read(len(expected_magic))
+                if actual_magic != expected_magic:
+                    raise SystemExit(f"{name} has unexpected magic {actual_magic!r}, expected {expected_magic!r}")
         else:
             shutil.copyfile(repo / name, dest)
         print(f"{name}: {dest.stat().st_size} bytes, sha256 {sha256(dest)}", file=sys.stderr)
-    return tag
+    return tag, title
 
 
 def main() -> None:
@@ -97,7 +116,9 @@ def main() -> None:
     if command == "tag":
         print(release_tag(repo))
     elif command == "collect":
-        print(f"tag={collect(repo, Path(sys.argv[3]))}")
+        tag, title = collect(repo, Path(sys.argv[3]))
+        print(f"tag={tag}")
+        print(f"title={title}")
     else:
         raise SystemExit(f"unknown command {command!r}")
 

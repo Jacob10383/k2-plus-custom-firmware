@@ -39,6 +39,7 @@ jobs:
       - name: Publish release
         env:
           TAG: ${{ steps.assets.outputs.tag }}
+          TITLE: ${{ steps.assets.outputs.title }}
         run: |
           set -euo pipefail
           # Only the content main has now becomes latest, so a rerun of an
@@ -64,6 +65,6 @@ jobs:
           git log -1 --format=%B > "$RUNNER_TEMP/notes.md"
           # Upload to a draft first so latest only moves once every file is there.
           gh release create "$TAG" "$RUNNER_TEMP"/assets/* \
-            --draft --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+            --draft --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md"
           gh release edit "$TAG" --draft=false --latest="$latest"
-          echo "Published $TAG (latest=$latest)"
+          echo "Published $TAG (title=$TITLE, latest=$latest)"
