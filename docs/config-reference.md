@@ -94,12 +94,6 @@ Shared serial bus used by CFS/box, motor control, and belt tension modules.
 [serial_485 serial485]
 serial: /dev/ttyS5          # RS-485 serial device
 baud: 230400                # Bus speed
-default_timeout: 1.0        # Normal command response timeout, seconds
-read_timeout: 0.05          # Low-level serial read timeout, seconds
-connect_settle: 0.05        # Delay after opening the serial device, seconds
-write_timeout: 1.0          # Low-level serial write timeout, seconds
-read_chunk: 4096            # Max bytes read at once
-max_queued_frames: 64       # Max received frames buffered before dropping old ones
 ```
 
 ## CFS Box
@@ -111,13 +105,13 @@ don't move them.
 
 ```ini
 [box]
-box_count: 4                # Discovery target, 1-4; lower values shorten startup
+box_count: 4                # Number of CFS units you have, 1-4; any beyond this are ignored
 state_path: /mnt/UDISK/printer_data/filament_box.json # Persistent box data
 purge_speed: 20             # Purge volumetric flow rate, mm3/s
 hotend_feed_speed: 20       # Feed volumetric flow rate, mm3/s
 hotend_feed_length: 63      # Printhead gears to hotend, mm
 print_prime_speed: 10       # Print-start prime flow rate, mm3/s
-print_prime_length: 20      # Print-start prime filament, mm
+print_prime_length: 15      # Prime when no purge runs, mm
 fallback_purge_length: 100  # Purge when no slicer matrix is available, mm
 default_temp: 220           # Fallback nozzle temp when print data is unavailable
 retract_length: 30          # Retract before cutting, mm
@@ -128,7 +122,7 @@ wastebin_pos_x: 133.0       # Wastebin X coordinate; K2 Pro: 124.0
 wastebin_pos_y: 378.0       # Wastebin Y coordinate; also the scraper row and pad back edge; K2 Pro: 329.0
 wastebin_approach_x: 160.0  # Staging X before climbing to the wastebin row; must be right of the flap
 wastebin_approach_y: 350.0  # Staging Y before climbing to the wastebin row; must be in front of the flap; K2 Pro: 300.0
-filament_retry_moves: Y350, X300, Y50, X50 # Moves before retrying a stalled load or blocked unload; K2 Pro: Y300, X250, Y50, X50
+filament_retry_moves: Y350, X300, Y50, X50 # Moves for retrying a stalled load or unload; K2 Pro: Y300, X250, Y50, X50
 travel_velocity: 18000.0    # XY service-move feedrate, mm/min
 z_velocity: 600.0           # Z service-move feedrate, mm/min
 pre_cut_pos_x: 10.0         # X position used before/after the cut stroke
@@ -136,6 +130,7 @@ pre_cut_pos_x: 10.0         # X position used before/after the cut stroke
 cut_pos_y: 200.0            # Y position used for the cut sequence
 cut_velocity: 30000.0       # Cut move feedrate, mm/min
 cut_accel: 6000.0           # Toolhead accel for cutter strokes, mm/s2
+cut_strokes: 1              # Cutter presses per cut, 1-5
 pre_cut_cal_pos_x: -5.0     # Starting X position for cut-position calibration
 check_cut_pos_x_max: -5.5   # Highest accepted X hit during cutter check/calibration; K2 Pro: -6.5
 check_cut_pos_x_min: -9.5   # Lowest accepted X hit during cutter check/calibration; K2 Pro: -10
@@ -146,7 +141,7 @@ clean_pad_front_y: 367.0    # Silicone pad front Y edge; K2 Pro: 320
 clean_pad_passes: 1         # Complete silicone scrub passes
 clean_velocity: 9000.0      # Flap strike, scraper, and pad feedrate, mm/min
 snap_fan_speed: 1.0         # Part-fan speed during flush-clean-snap, 0-1
-snap_fan_dwell_ms: 3000     # Part-fan dwell before snap retract, ms
+snap_fan_dwell_ms: 3000     # Part-fan dwell after the snap retract, ms
 clog_detection: True        # Pause when the extruder feeds but the CFS stops refilling
 clog_extruder_length: 80    # Extruder feed with no CFS refill before pausing, mm; minimum 30
 ```
@@ -177,8 +172,7 @@ K2 load-cell probe and multi-sample Z-home settings.
 
 ```ini
 [prtouch]
-z_offset: 0                 # Probe offset
-register_as_probe: True     # False keeps PRTouch as an alternate prtouch: chip
+z_offset: 0                 # Saved by Save Z offset; don't set it in overrides.cfg
 speed: 5                    # Probe speed, mm/s
 lift_speed: 40              # Probe lift speed, mm/s; K2 Pro: 10
 samples: 1                  # Standard probe samples
@@ -205,19 +199,6 @@ scrub_detect_deflection: 0.035
 scrub_tab_depth: 0.15
 scrub_no_tab_depth: 0.05
 scrub_speed: 10
-step_swap_pin: !PC7         # Stepper-MCU synchronization pin
-pres_swap_pin: nozzle_mcu:PA15 # Nozzle-MCU pressure synchronization pin
-pres_cfg_regs: 60           # CS1237 configuration byte
-pres_acq_tkms: 0.78125      # Pressure acquisition interval, ms
-pres_tri_hold: 4000, 10000, 500
-pres_tri_fter: 5.0, 1.0, 0.8
-pres_ded_tkms: 128
-pres_idle_swap_state: 1
-pres_release_timeout: 0.250 # Release acknowledgement timeout, seconds
-pres_ack_timeout: 0.250     # Pressure acknowledgement timeout, seconds
-pres_rearm_delay: 0.010     # Delay before rearming pressure detection, seconds
-pres_cs0_pin: nozzle_mcu:PB13, nozzle_mcu:PB14
-# pres_cs1_pin … pres_cs7_pin: additional pressure-sensor channels, unset by default
 ```
 
 ## Motor Control
@@ -229,7 +210,6 @@ parameter overrides, calibration, and motor fault reporting.
 [motor_control]
 motor_axes: x, y, z, z1     # Motion axes that have these motors; must include x and y; K2 Pro: x, y
 cut_pos_offset: 0.4         # Added to measured cutter hit when saving cut_pos_x
-mcu_temperature_sensors: x, y, z, z1, e # Motors shown as motor_<axis>_MCU temperature sensors; none disables; K2 Pro: x, y, e
 suppressed_calibration_axes: none # Motors with no startup "not calibrated" warning; set by MOTOR_SUPPRESS_CALIBRATION_WARNING
 
 x_param_stall_pos_err_rad: 0.007
@@ -277,11 +257,8 @@ accepts these parameter names:
     motor_param_Ke
     motor_param_L
     motor_param_R
-    param_elec_offset
-    param_elec_offset_err_deg
     param_encoder_calibtate_official_ud_cal_set
     param_motion_dir
-    param_phase_order_invert
     param_stall_cur_A
     param_stall_mode
     param_stall_pos_err_rad
@@ -316,16 +293,13 @@ K2 Pro has one Z motor and one switch.
 [z_align]
 endstop_pin_z: PA15, PA8   # Bottom switch pins, one per Z motor; K2 Pro: PA15
 zd_up: 0                   # Direction level that moves Z away from the switches; K2 Pro: 1
-zes_untrig: 1              # Logic level reported by an untriggered switch
-quick_speed: 30            # Fast drop onto the switches, mm/s; K2 Pro: 6.2
+quick_speed: 30            # Fast drop onto the switches, mm/s; K2 Pro: 15
 slow_speed: 10             # Slow settle onto the switches, mm/s; K2 Pro: 6.2
 rising_dist: 5             # Lift between the fast and slow passes, mm
-filter_cnt: 10             # Consecutive switch samples required for a trigger
 retries: 5                 # Alignment attempts before homing fails
 retry_tolerance: 10        # Allowed mismatch between the two Z motors, in step-pin toggles; K2 Plus only
 rise_distance: 340         # Rise after alignment, mm; K2 Pro: 290
-rise_speed: 50             # Rise speed, mm/s; K2 Pro: 10
-temp_rise_max_z_accel: 200 # Accel cap for that rise, mm/s2
+rise_speed: 50             # Rise speed, mm/s; K2 Pro: 30
 safe_dist: 40              # Furthest one side drops after the other side's switch triggers, mm; K2 Pro: 25
 timeout: 30                # Seconds allowed for one alignment attempt; K2 Pro: 60
 zmax: 350                  # Z at the bottom switch, the printer's nominal height; K2 Pro: 300
@@ -345,40 +319,16 @@ target_tension: 140
 tension_tolerance: 0.02
 calibration_low_tension: 140
 calibration_high_tension: 160
-tighten_direction: 1
-control_gain: 1.0
-max_adjust_step: 12
-max_adjustments: 200
-settle_rounds: 2
 settle_distance: 50        # compact symmetric sweep around (175,175)
 settle_speed: 60
-settle_margin: 5.0
-relax_time: 0.25
-move_seconds_per_unit: 0.007
-post_move_settle: 0.15
-adc_samples: 3
-adc_sample_interval: 0.12
-serial_timeout: 1.0
 
 [belt_mdl y]
 target_tension: 140
 tension_tolerance: 0.02
 calibration_low_tension: 140
 calibration_high_tension: 160
-tighten_direction: 1
-control_gain: 1.0
-max_adjust_step: 12
-max_adjustments: 200
-settle_rounds: 2
 settle_distance: 50        # compact symmetric sweep around (175,175)
 settle_speed: 60
-settle_margin: 5.0
-relax_time: 0.25
-move_seconds_per_unit: 0.007
-post_move_settle: 0.15
-adc_samples: 3
-adc_sample_interval: 0.12
-serial_timeout: 1.0
 ```
 
 ## Extended Zone Transform
@@ -485,13 +435,4 @@ chamber_full_load: 0.35   # Load used when chamber PWM is 100%
 max_combined_load: 1.1    # Total normalized load allowed
 minimum_useful_chamber_power: 0.20 # Smaller chamber cap is rounded to zero
 debug: False              # Log limiter decisions
-```
-
-## Force Stop Homing
-
-Adds the UI/webhook path that can abort active homing or a drip move.
-
-```ini
-[force_stop_homing]
-# config options: none
 ```

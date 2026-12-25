@@ -22,7 +22,7 @@ This is an independent project and is not affiliated with Creality.
 - `extras/` — Kalico extensions for K2-specific hardware and functionality
 - `docs/` — user documentation
 
-The firmware images, `rootfs.ext2` and `kernel.img`, are attached to each
+The firmware images, `rootfs.sqsh` and `kernel.img`, are attached to each
 [release](https://github.com/Jacob10383/k2-plus-custom-firmware/releases).
 
 For installation, setup, calibration, OrcaSlicer configuration, updates, and

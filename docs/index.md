@@ -17,3 +17,5 @@ To install it, follow the [installation guide](install.md).
 
 !!! tip "Need help?"
     Ask in the [Discord](https://discord.gg/RcnUFd7dfX) for setup help, bug reports, and updates.
+
+Everything here is free and stays that way. If it's been useful, you can [buy me a coffee](https://ko-fi.com/jacob10383).

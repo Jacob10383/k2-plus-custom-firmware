@@ -1,91 +1,66 @@
 # Calibration
 
-## Probe modes
+## Before your first print
 
-| Mode | What it does |
+Open Fluidd, make sure the build plate is on and empty, and select **Calibrate**
+on the **Calibration** card.
+
+It calibrates the cutter, the probe if you have a Cartographer, and input
+shaping.
+
+The card is also on the **Tune** page, where you can redo any step later.
+
+### Cartographer
+
+If you picked **Something else** as your mount during setup,
+[add its values](#other-mounts) first.
+
+The load cell sets print Z by default. To use Cartographer Touch instead, select
+it next to **Set print Z with** before calibrating.
+
+## Change, add or remove a Cartographer
+
+On the **Tune** page, select **Change** or **Set up** next to **Cartographer**
+and pick your mount. To remove a Cartographer, pick **No Cartographer**.
+
+If you swapped the actual mount, calibrate the probe again before homing.
+
+Add or remove the Y-endstop spacer to match your mount:
+
+| Mount | Y-endstop spacer |
 | --- | --- |
-| Mixed | Cartographer scans the bed, PRTouch does touch operations (Z offset) |
-| Cartographer | Cartographer does both |
-| PRTouch | PRTouch does both |
+| Stranula | 5.8 mm |
+| JimmyV | None |
+| JimmyV (3DO camera) | None |
+| Other | Yours |
 
-On a new install, bootstrap picks Mixed when a Cartographer is plugged in and
-PRTouch otherwise. Updates keep your mode.
+### Other mounts
 
-Mixed and Cartographer modes expect the K2 Improvements Cartographer mount and
-the 5.8 mm Y-endstop spacer. Change the configuration if your setup differs.
-PRTouch mode expects no spacer; remove it if one is fitted.
+Add your mount's values to `overrides.cfg` before homing:
 
-Check the current mode:
+```ini
+[cartographer]
+x_offset: 0       # Coil center relative to the nozzle, in mm.
+y_offset: 12
 
-```sh
-bootstrap --probe
+[bed_mesh]        # Area the coil can reach.
+mesh_min: 10, 10
+mesh_max: 340, 340   # 290, 290 on a K2 Pro
 ```
 
-Switch modes:
+If you fitted a Y-endstop spacer, also add this, using your own value for both
+lines:
 
-```sh
-bootstrap --probe mix
-bootstrap --probe carto
-bootstrap --probe prtouch
+```ini
+[stepper_y]
+position_endstop: -0.4
+position_min: -0.4
 ```
 
-Bootstrap restarts Klipper after switching.
+The value is the spacer's thickness minus 6.2 on a K2 Plus, or minus 6.5 on a
+K2 Pro. For example, a 5.8 mm spacer on a K2 Plus is `-0.4`.
 
-## Required after installation
-
-### 1. Calibrate the probe
-
-Run only the commands for your probe mode.
-
-=== "Mixed"
-
-    First, home the printer:
-
-    ```gcode
-    G28
-    ```
-
-    Wait for homing to finish, then run:
-
-    ```gcode
-    PRTOUCH_SCAN_CALIBRATE
-    ```
-
-=== "Cartographer"
-
-    First, home the printer:
-
-    ```gcode
-    G28
-    ```
-
-    Wait for homing to finish, then run:
-
-    ```gcode
-    CARTOGRAPHER_TOUCH_CALIBRATE
-    SAVE_CONFIG RESTART=0
-    CARTOGRAPHER_SCAN_CALIBRATE METHOD=touch
-    SAVE_CONFIG RESTART=0
-    ```
-
-=== "PRTouch"
-
-    No probe calibration is required.
-
-### 2. Calibrate the cutter
-
-```gcode
-CALIBRATE_CUT_POS
-```
-
-### 3. Calibrate input shaper
-
-```gcode
-SHAPER_CALIBRATE
-SAVE_CONFIG RESTART=0
-```
-
-## Other calibration and maintenance
+## Maintenance
 
 ### Motor calibration
 

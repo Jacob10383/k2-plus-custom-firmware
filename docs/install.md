@@ -19,10 +19,6 @@ telemetry.
 
 Power cycle the printer when instructed.
 
-If Jacobean's firmware was installed before, the installer asks whether to keep
-your setup, reset system files or start over. See
-[Updates & Recovery](updates-recovery.md).
-
 ## First boot
 
 After the printer starts again, connect it to the network:
@@ -32,25 +28,19 @@ After the printer starts again, connect it to the network:
   same network. Otherwise, use the printer screen only far enough to join the
   network.
 
-If you use a Cartographer, it should be plugged in. Then SSH into the printer as `root`
-(password `creality_2024`) and run:
+If you have a Cartographer, plug it in.
 
-```sh
-bootstrap
-```
+Open the printer's IP address in a browser, select **Set up**, and follow the
+page.
 
-Change the password with `passwd` if you so choose.
+When it finishes, Fluidd is at the same address and Mainsail is on port `4409`.
 
-When bootstrap finishes, Fluidd is available on port `4408` and Mainsail on
-port `4409` at the printer's IP address.
-
-See [Probe modes](calibration.md#probe-modes) for the mode bootstrap picks
-and the mount and Y-endstop spacer each mode expects.
+The SSH login is `root` with password `creality_2024`. Change it with `passwd`
+if you so choose.
 
 ## Before your first print
 
-1. [Calibrate the printer](calibration.md). Follow the path that applies to
-   your probe mode.
+1. [Calibrate the printer](calibration.md).
 2. [Set up OrcaSlicer](setup.md) after calibration.
 3. Read [CFS and RFID](cfs.md) to find the Fluidd CFS widget, its controls,
    and RFID setup.

@@ -2,63 +2,33 @@
 
 ## CFS Fluidd widget
 
-The CFS is controlled through a custom Fluidd widget called **Filament Box**.
-It shows the CFS and filament-path state, lets you select a slot or unload
-filament, and stores the material details for each slot. While it loads,
-unloads or changes filament it shows each step and how far along it is. If a
-print pauses there, it says what to do before you resume.
-
-Open the widget settings with the cog to change runout swapping, unloading
-after a print, and RFID reading options. The Fluidd console is where the
-firmware reports CFS status, errors, and troubleshooting information.
+The CFS is controlled through Fluidd's **Filament Box** widget. Open the
+widget settings with the cog to change runout swapping, unloading after a
+print, and RFID reading options.
 
 !!! note "Touchscreen"
-    **Fluidd is the recommended interface for CFS.** HelixScreen is a
-    3rd party project. It's CFS support on this firmware may be rough around the edges or entirely broken in places. If the screen and Fluidd disagree,
-    trust Fluidd and its console. For screen-only problems, use HelixScreen's
-    [quick debugging guide](https://github.com/prestonbrown/helixscreen/blob/main/docs/user/TROUBLESHOOTING.md#quick-debugging-guide)
-    and report it upstream.
+    **[HelixScreen](https://github.com/prestonbrown/helixscreen)** is a
+    third-party project with active CFS support for this firmware, though
+    **Fluidd** is still the reference if the two ever disagree. For screen-only
+    issues, open an [issue on GitHub](https://github.com/prestonbrown/helixscreen/issues)
+    or drop by their [Discord](https://discord.gg/RZCT2StKhr); they're quick to
+    help.
 
 ## Runout
 
-When a spool runs out, the print carries on with the filament left in the
-tube. Once that is used up, the printer changes to another slot with the same
-material and color. It pauses if there is none, or if runout swapping is off.
-When it pauses, put in a new spool or pick another slot, then resume.
+When a spool runs out, the print continues with the filament left in the tube,
+then switches to another slot with the same material and color (or pauses if
+none matches or runout swapping is off).
 
-While the leftover is printing, Filament Box shows roughly how much of it is
-left. The estimate needs a few loads from that CFS first, and it is not shown
-after Klipper restarts.
-
-If the print ends first, the leftover stays loaded. The next print uses it if
-it starts on that slot. Otherwise it is purged into the waste bin, which can
-take several minutes. To pull it out by hand instead, run
-`BOX_UNLOAD MANUAL=1`.
-
-## External spool
-
-A print that changes between the External spool and a CFS slot pauses at the
-change. Pull the External filament out, or insert it, as the console says,
-then resume.
-
-Outside a print, loading a CFS slot while the External spool is loaded
-releases its filament and stops. Pull it out, then load the slot again.
-
-## CFS goes offline
-
-If the CFS feeding a print disconnects, the print pauses until it reconnects.
-A CFS connected after Klipper started needs a Klipper restart.
+If the print ends before the leftover is used up, it stays loaded for the next
+print on that slot; switching slots purges it into the waste bin. To pull it
+out by hand instead, run `BOX_UNLOAD MANUAL=1`.
 
 ## Spoolman
 
-You can optionally link a Spoolman spool to each CFS slot from Filament Box.
-First connect Spoolman by uncommenting `[spoolman]` in `moonraker.conf` and
-setting `server:` to your Spoolman address. `bootstrap --update configs`
-replaces `moonraker.conf`, so add it again after updating the configuration.
-
-Open a slot, choose **Select spool**, then save it. Its filament details and
-remaining weight are shown in Filament Box, and it becomes the active Spoolman
-spool when that slot is loaded.
+To link Spoolman spools to CFS slots, uncomment `[spoolman]` in
+`moonraker.conf` and set `server:` to your Spoolman address. Then open a slot
+in Filament Box, choose **Select spool**, and save it.
 
 To also set each linked spool's Spoolman location to its CFS slot, add
 `[spoolman_location]` to `overrides.cfg`. See
@@ -66,87 +36,39 @@ To also set each linked spool's Spoolman location to its CFS slot, add
 
 ## RFID
 
-If you do not plan to write your own RFID tags for your spools, you can ignore
-the rest of this section.
+The printer reads RFID tags to fill Filament Box slot details (material, color,
+brand, name, and remaining filament). It does not write tags.
 
-RFID fills Filament Box slot details automatically: material, color, brand,
-name, and remaining filament. The printer only reads tags. It does not write
-them.
-
-There are two readers. Both update the same Filament Box card in Fluidd.
-
-### CFS slots
-
-Open **Filament Box → settings** (the cog) for the two RFID options. Both are
-off by default.
-
-- **Read RFID on insertion** — when a spool is inserted into the CFS, read
-  its RFID tag once to populate its saved filament details. Filament must
-  be unloaded.
-- **Read RFID after Klipper starts** — when Klipper starts, read present
-  spools the CFS holds no tag record for. The CFS loses its records when it
-  loses power, so a printer power cycle spins every occupied slot. It only
-  runs when no filament is loaded. Saved slot details (name, color,
-  material) live in Klipper and survive a power cycle; RFID remaining % does
-  not, so getting it back is the only reason to enable this.
-
-### External reader
-
-Tap a spool against the printer’s standalone reader. A successful scan beeps
-and fills the **External** slot on the Filament Box card.
-
-The external reader does not show remaining filament.
+- **CFS slots:** Open **Filament Box → settings** (the cog) for the two RFID
+  options (both off by default):
+  - **Read RFID on insertion** — reads a spool's tag once when inserted
+    (filament must be unloaded).
+  - **Read RFID after Klipper starts** — re-reads occupied slots that the CFS
+    has no tag record for (e.g. after a power cycle). Saved slot details
+    survive power cycles in Klipper; only RFID remaining % is lost, so getting
+    that back is the only reason to enable this.
+- **External reader:** Tap a spool against the printer's standalone reader to
+  fill the **External** slot.
 
 ### Resolution
 
-A tag identifies a spool in one of two ways. Pick one when you write it.
-
-- **[Spoolman](#spoolman-ids-on-rfid-tags)** — put the Spoolman spool ID in `reserve`. Material,
-  color, brand, and name come from Spoolman. `filamentId` and `color` on the
-  tag are ignored.
-- **[Catalog](#catalog)** — put a material code in `filamentId` and `#RRGGBB`
-  in `color`. Leave `reserve` as `000000`. Brand, name, material, and flush
-  temperature come from a mapping you saved, or else the Creality catalog.
-  If the code is not in the catalog and has no mapping, the slot is left
-  as-is.
-
-If `reserve` is an integer greater than 1, the Spoolman path wins even if
-`filamentId` is also set. `000000` and `000001` are not spool IDs; stock
-Creality tags often have `1` in this field.
-
-Tags are 40-character Creality records. Resolution uses `filamentId`,
-`color`, and `reserve`. See
-[this tag writer](https://github.com/DnG-Crafts/K2-RFID) for an example.
+Tags are 40-character Creality records (see
+[this tag writer](https://github.com/DnG-Crafts/K2-RFID) for an example).
+Resolution uses `filamentId`, `color`, and `reserve`:
 
 | date | vendor | batch | **filamentId** | **color** | length | serial | **reserve** |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 5 | 4 | 2 | 6 | 7 | 4 | 6 | 6 |
 | `AB124` | `0276` | `A2` | `101001` | `#FFFFFF` | `0165` | `000001` | `000000` |
 
-### Spoolman IDs on RFID tags
-
-Use this if you want the slot filled from Spoolman. Write the spool ID in
-`reserve`, zero-padded, greater than 1 (`000091`). The other fields are not
-used.
-
-If Spoolman’s material is not already in the Filament Box catalog, it is added
-with a default flush temperature. The console tells you to set the real flush
-temperature in the slot UI.
-
-**Select spool** on the Filament Box card assigns a spool to that slot without
-writing the tag. It does not change how a later RFID scan resolves.
-
-A slot with a Spoolman spool shows remaining weight from Spoolman, not the
-RFID percentage.
+- **Spoolman ID:** Write a zero-padded Spoolman spool ID greater than `1` in
+  `reserve` (e.g. `000091`). `filamentId` and `color` are ignored (`000000`
+  and `000001` are treated as unset, since stock Creality tags often use `1`).
+- **Catalog:** Leave `reserve` as `000000` and set `filamentId` + `color`
+  (`#RRGGBB`). A 6-character `filamentId` whose last five characters match a
+  catalog code still resolves (`101001` → `01001`).
 
 ### Catalog
-
-Use this if you are not using Spoolman, or you only want a material/color
-profile from the tag. Write `filamentId` and `color` (`#RRGGBB`). Leave
-`reserve` as `000000`.
-
-A 6-character `filamentId` whose last five characters match a catalog code
-still resolves (`101001` → `01001`).
 
 This firmware uses the same material codes Creality uses:
 
@@ -232,11 +154,3 @@ Map it with: _BOX_RFID_MAP_SET CODE=ZZ9999 MATERIAL=PLA BRAND="Brand" NAME="Name
 Edit the material, brand, name, and temperature, then run it. The mapping is
 saved and applied to the slot that just scanned. Later scans of that code
 reuse it. Color stays whatever is on the tag.
-
-### Remaining filament shown in box card
-
-| Slot | What’s shown |
-| --- | --- |
-| CFS, RFID only | Tag remaining % |
-| CFS or External, Spoolman assigned | Spoolman remaining weight |
-| External, no Spoolman | No remaining value |

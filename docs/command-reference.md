@@ -31,6 +31,7 @@ Klipper and Cartographer commands remain in their own documentation.
 | `BOX_LOAD [SLOT=0]` | Loads a physical zero-based CFS slot without the full tool-change policy. |
 | `BOX_UNLOAD [MANUAL=0\|1]` | Fully unloads the active filament. `MANUAL=1` skips heating and cutting. On filament left over from a spool that ran out, it instead releases the filament for you to pull out by hand. |
 | `BOX_CUT [FORCE=0\|1]` | Runs the cutter directly. |
+| `BOX_PURGE [LENGTH=100]` | Purges up to 500 mm of the loaded filament at the waste bin. Works while idle or paused. |
 | `BOX_BUFFER_RETRACT` | Runs the CFS buffer retract phase. |
 | `BOX_DEBUG [RAW=0\|1]` | Prints complete Box, topology, slot, sensor, and RFID diagnostics. |
 
@@ -46,6 +47,10 @@ Klipper and Cartographer commands remain in their own documentation.
 
 | Command | Behavior |
 | --- | --- |
+| `PROBE_STATUS` | Shows Cartographer status, mount preset, active probes, the print Z probe, and effective Y/mesh geometry. |
+| `LIST_PROBES` | Lists the probes and shows which is the default. |
+| `SET_PRINT_Z PROBE=load_cell\|cartographer_touch` | Chooses which probe sets the final print Z offset. |
+| `Z_OFFSET_APPLY_PROBE` | Applies the current Z offset to the [print Z probe](calibration.md#cartographer). Fluidd's Save Z offset button uses this command. Run `SAVE_CONFIG` to keep the change. |
 | `PRTOUCH_HOME [TRAVEL_SPEED=] [Z_HOP=] [PRINT_TEMP=]` | Runs a multi-sample PRTouch Z home; optional print temperature applies thermal compensation. |
 | `PRTOUCH_SCAN_CALIBRATE [MODEL=default]` | Uses PRTouch to establish nozzle Z=0 for the Cartographer scan model. |
 | `AXIS_TWIST_COMPENSATION_CALIBRATE PROBE=cartographer REFERENCE_PROBE=prtouch\|cartographer_touch` | Calibrates axis twist for Cartographer scans against PRTouch or Cartographer touch. Run `SAVE_CONFIG`, then regenerate the bed mesh. Replaces `PRTOUCH_AXIS_TWIST_COMPENSATION`. |

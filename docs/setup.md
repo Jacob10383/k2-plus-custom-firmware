@@ -49,7 +49,7 @@ print can be CPU-intensive on the printer.
 
 ### Change Filament G-code
 
-Leave this field empty.
+Delete everything in this field.
 
 ## CFS slots and sync
 
