@@ -809,14 +809,16 @@ class _VirtualSDGCodeProxy:
     def reset_failure(self):
         self.failed = False
 
-    def run_script(self, script):
+    def run_script(self, script, *args, **kwargs):
         try:
-            result = self.delegate.run_script(script)
+            result = self.delegate.run_script(script, *args, **kwargs)
         except BaseException:
             self.failed = True
             raise
+        cancel_flag = kwargs.get("cancel_flag")
         if (self.owner.candidate_due
-                and not self.failed and not self.disabled):
+                and not self.failed and not self.disabled
+                and not (cancel_flag and cancel_flag[0])):
             try:
                 self.owner._after_sd_line(script)
             except Exception:
@@ -1513,9 +1515,7 @@ class PowerLossRecovery:
                      "chamber_min": float(chamber.min_speed),
                      "chamber_max": float(chamber.max_speed),
                      "chamber_manual": float(floor.manual_speed)},
-            "pressure_advance": {"advance": float(stepper.pressure_advance),
-                                 "smooth": float(
-                                     stepper.pressure_advance_smooth_time)},
+            "pressure_advance": self._capture_pressure_advance(stepper),
             "limits": {"velocity": float(self.toolhead.max_velocity),
                        "accel": float(self.toolhead.max_accel),
                        "cruise": float(self.toolhead.min_cruise_ratio),
@@ -1625,6 +1625,18 @@ class PowerLossRecovery:
             raise gcmd.error("PLR recovery failed: %s" % exc)
         finally:
             self.recovering = False
+
+    def _capture_pressure_advance(self, stepper):
+        state = {"advance": float(stepper.pressure_advance),
+                 "smooth": float(stepper.pressure_advance_smooth_time)}
+        # Only native-MCU Kalico has the adaptive curve.
+        exponent = float(getattr(stepper, "pressure_advance_flow_exponent", 0.0))
+        if exponent:
+            state.update(
+                flow_exponent=exponent,
+                min_flow=float(stepper.pressure_advance_min_flow),
+                max_flow=float(stepper.pressure_advance_max_flow))
+        return state
 
     def _validate_snapshot(self, snapshot):
         if self._tuning_active() or self._exclude_active():
@@ -1791,8 +1803,12 @@ class PowerLossRecovery:
                 limit["velocity"], limit["accel"], limit["cruise"],
                 limit["corner"], limit["z_velocity"], limit["z_accel"]))
         pa = snapshot["pressure_advance"]
-        self._run("SET_PRESSURE_ADVANCE ADVANCE=%.8f SMOOTH_TIME=%.8f" % (
-            pa["advance"], pa["smooth"]))
+        command = "SET_PRESSURE_ADVANCE ADVANCE=%.8f SMOOTH_TIME=%.8f" % (
+            pa["advance"], pa["smooth"])
+        if pa.get("flow_exponent"):
+            command += " FLOW_EXPONENT=%.8f MIN_FLOW=%.8f MAX_FLOW=%.8f" % (
+                pa["flow_exponent"], pa["min_flow"], pa["max_flow"])
+        self._run(command)
         plane = int(snapshot["arc_plane"])
         if plane not in (0, 1, 2):
             raise ValueError("invalid arc plane")

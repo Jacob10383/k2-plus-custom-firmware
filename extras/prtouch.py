@@ -809,6 +809,8 @@ class PRTouchEndstopWrapper:
             if missing_xy:
                 self.gcode.run_script_from_command(
                     'G28 ' + ' '.join(missing_xy))
+            # As G28 Z with the load cell: clean before the nozzle touches.
+            self.gcode.run_script_from_command('NOZZLE_CLEAN')
             if z_align is not None:
                 z_align.wait_prepare_complete()
             toolhead.manual_move(
@@ -833,7 +835,10 @@ class PRTouchEndstopWrapper:
             "prtouch: nozzle Z=%.4f (median=%.4f range=%.4f); "
             "running carto scan calibrate"
             % (self.position_endstop, trigger_z, _sample_range(best)))
-        macro._calibrate(model)
+        try:
+            macro._calibrate(model)
+        except RuntimeError as err:
+            raise gcmd.error(str(err))
         self.gcode.run_script_from_command('SAVE_CONFIG RESTART=0')
 
     def cmd_PRTOUCH_HOME(self, gcmd):

@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
-"""
-K2 UDISK environment slot manager.
-
-Swaps /mnt/UDISK contents between two named environment slots
-('stock' and 'custom') with idempotent file moves and an atomic
-U-Boot env write.
+"""K2 firmware switcher ('stock' <-> 'custom').
 
 Usage:
     swap                # swap to the other environment
@@ -18,9 +13,8 @@ from __future__ import annotations
 import argparse
 import binascii
 import datetime
-import hashlib
+import fcntl
 import os
-import shutil
 import signal
 import stat
 import struct
@@ -28,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -38,79 +31,25 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 UDISK = Path("/mnt/UDISK")
-SLOTS_DIR = UDISK / ".slots"
+P14_CUSTOM_MOUNT = Path("/mnt/.k2-p14/p14")
+RV_DATA_DEV = Path("/dev/mmcblk0p13")
+RV_DATA_PARTITION_NAME = "rv_data"
+KERNEL_SLOT_SIZE = 16 * 1024 * 1024
+
 ENV_SIZE = 0x20000
 ENV_DEVICES = {
     "p2": Path("/dev/mmcblk0p2"),
     "p3": Path("/dev/mmcblk0p3"),
 }
 ENV_SNAPSHOT_FILE = "env.bin"
-PROTECTED_SLOT_FILES = {ENV_SNAPSHOT_FILE}
-MANAGED_UDISK_NAMES = {".slots", ".install", ".k2-custom-root-overlay"}
-
-SERVICE_TARGETS = [
-    {"name": "helixscreen", "systemd": ["helixscreen"], "init": []},
-    {"name": "moonraker", "systemd": ["moonraker"], "init": ["moonraker"]},
-    {"name": "klipper", "systemd": ["klipper"], "init": ["klipper"]},
-    {"name": "klipper-mcu", "systemd": [], "init": ["klipper_mcu"]},
-    {"name": "webrtc", "systemd": [], "init": ["webrtc"]},
-    {"name": "app", "systemd": [], "init": ["app"]},
-    {"name": "device_manager", "systemd": [], "init": ["device_manager"]},
-]
-# SIGKILLed before anything else: stock's Monitor restarts webrtc, log_main
-# and the app servers when they die, and wipe_data (factory reset, rm -rf
-# under /mnt/UDISK) ignores SIGTERM.
-FIRST_KILL_PROCESSES = ["Monitor", "wipe_data"]
-# Shell scripts run as `sh <script>`, so killall cannot match them by name.
-UDISK_WRITER_SCRIPTS = [
-    "/usr/bin/auto_uvc.sh",
-    "/usr/bin/report.sh",
-    "/sbin/swupdate_cmd.sh",
-]
-UDISK_WRITER_PROCESSES = [
-    "device_manager",
-    "cam_app",
-    "webrtc_local",
-    "webrtc",
-    "master-server",
-    "audio-server",
-    "wifi-server",
-    "app-server",
-    "display-server",
-    "upgrade-server",
-    "web-server",
-    "Monitor",
-    "log_main",
-    "cam_sub_app",
-    "ai_engine",
-    "ai_capture",
-    "yolo_attention",
-    "burn-server",
-    "swupdate",
-    "swupdate-progress",
-    "adbd",
-    "helix-screen",
-    "helix-splash",
-    "helix-watchdog",
-    "moonraker.py",
-    "klippy.py",
-]
+SLOT_STATE_FILE = "active_slot"
 
 CUSTOM_ROOTFS_SENTINEL = Path("/etc/.k2_custom")
-CUSTOM_KERNEL_MARKER = "-k2jt"
 
-PARTITION_PAIRS = {
-    "A": {"root": "/dev/mmcblk0p6", "boot": "/dev/mmcblk0p4", "boot_env": "bootA", "root_env": "rootfsA"},
-    "B": {"root": "/dev/mmcblk0p7", "boot": "/dev/mmcblk0p5", "boot_env": "bootB", "root_env": "rootfsB"},
+STOCK_PAIRS = {
+    "A": {"boot_env": "bootA", "root_env": "rootfsA"},
+    "B": {"boot_env": "bootB", "root_env": "rootfsB"},
 }
-
-ANDROID_BOOT_MAGIC = b"ANDROID!"
-MAX_KERNEL_SIZE = 32 * 1024 * 1024
-GZIP_MAGIC = b"\x1f\x8b\x08"
-LINUX_BANNER = b"Linux version "
-SQUASHFS_MAGIC = b"hsqs"
-EXT_MAGIC_OFFSET = 1024 + 56
-EXT_MAGIC = b"\x53\xef"
 
 BOOT_RESOURCE_PARTITION_NAME = "boot-resource"
 BOOT_RESOURCE_MAGIC_FILE = "magic.bin"
@@ -120,12 +59,19 @@ BMP_MAGIC = b"BM"
 BMP_HEADER_SIZE = 54
 
 
+def custom_boot_normal(slot: int) -> str:
+    # Stock U-Boot expects <=7 short space-separated tokens with a DRAM hex addr at argv[2].
+    if slot == 0:
+        return "sunxi_flash read 43000000 rv_data;bootm 43000000"
+    if slot == 1:
+        return "sunxi_flash read 43000000 rv_data 2000000;bootm 44000000"
+    raise ValueError(f"invalid slot {slot!r}")
+
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 
-# Under the installer (--nested), output sits inside the installer's own
-# step: no header or success line, steps become plain indented titles.
 NESTED = False
 _indent = "  "
 
@@ -137,13 +83,6 @@ def header(message: str) -> None:
     print(f"  \033[36m╭{bar}╮\033[0m")
     print(f"  \033[36m│\033[0m  \033[1m{message}\033[0m  \033[36m│\033[0m")
     print(f"  \033[36m╰{bar}╯\033[0m", flush=True)
-
-
-def section(message: str) -> None:
-    if NESTED:
-        print(f"    {message}", flush=True)
-    else:
-        print(f"\n  \033[1;36m▸\033[0m \033[1m{message}\033[0m", flush=True)
 
 
 def log(message: str) -> None:
@@ -159,352 +98,112 @@ def log_status(label: str, value: str) -> None:
 
 
 def success(message: str) -> None:
-    if not NESTED:
-        print(f"\n  \033[1;32m✓ {message}\033[0m", flush=True)
-
-
-@contextmanager
-def step(title: str, done: str):
-    """Run a step under a "▸ title" line, then print "✓ done" if it finished."""
-    global _indent
-    outer = _indent
-    section(title)
-    _indent = outer + "  " if NESTED else "    "
-    try:
-        yield
-        if not NESTED:
-            print(f"  \033[32m✓\033[0m {done}", flush=True)
-    finally:
-        _indent = outer
-
-
-def read_fw_env(key: str) -> str | None:
-    result = subprocess.run(
-        ["fw_printenv", key],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        return None
-    line = result.stdout.strip()
-    prefix = f"{key}="
-    if not line.startswith(prefix):
-        return None
-    return line[len(prefix):]
+    if NESTED:
+        return
+    print(f"\n  \033[1;32m✓ {message}\033[0m", flush=True)
 
 
 # ---------------------------------------------------------------------------
-# Precondition checks
+# Basic helpers
 # ---------------------------------------------------------------------------
-
-def require_root() -> None:
-    if os.geteuid() != 0:
-        raise SystemExit("run this as root on the K2")
-
 
 def ignore_sighup() -> None:
     try:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    except (AttributeError, OSError, ValueError):
+    except OSError:
         pass
 
 
-def require_udisk() -> None:
-    if not UDISK.is_dir():
-        raise SystemExit(f"{UDISK} does not exist")
-    if not os.path.ismount(UDISK):
-        raise SystemExit(f"{UDISK} is not a mountpoint")
-    probe = UDISK / ".swap-write-test"
-    try:
-        probe.write_text("ok\n", encoding="utf-8")
-        probe.unlink()
-    except OSError as exc:
-        raise SystemExit(f"{UDISK} is not writable: {exc}") from exc
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise SystemExit("must be run as root")
 
 
-def service_control(action: str, targets: list[dict[str, list[str] | str]]) -> None:
-    for target in targets:
-        handled = False
-        if shutil.which("systemctl"):
-            for unit in target["systemd"]:
-                result = subprocess.run(
-                    ["systemctl", action, unit],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if result.returncode == 0:
-                    handled = True
-                    break
-
-        for svc in target["init"]:
-            init_script = Path("/etc/init.d") / svc
-            if not init_script.exists():
-                continue
-            result = subprocess.run(
-                [str(init_script), action],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+def p14_root(running_env: str) -> Path:
+    """Return mountpoint of physical mmcblk0p14 for the running environment."""
+    if running_env == "custom":
+        if not P14_CUSTOM_MOUNT.is_mount():
+            raise SystemExit(
+                f"physical UDISK mount {P14_CUSTOM_MOUNT} is not mounted; "
+                "this install does not appear to be running the dedicated-slot layout"
             )
-            if result.returncode == 0:
-                handled = True
-                break
-
-        if handled:
-            log(f"{'stopped' if action == 'stop' else action + 'ed'} {target['name']}")
-
-
-def kill_process(name: str, *signal_args: str) -> None:
-    result = subprocess.run(
-        ["killall", *signal_args, name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if result.returncode == 0:
-        log(f"killed {name}")
-
-
-def kill_scripts(paths: list[str]) -> None:
-    wanted = {path.encode() for path in paths}
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit() or int(pid) == os.getpid():
-            continue
-        try:
-            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        except OSError:
-            continue
-        match = wanted.intersection(argv)
-        if not match:
-            continue
-        try:
-            os.kill(int(pid), signal.SIGKILL)
-        except OSError:
-            continue
-        log(f"killed {os.path.basename(match.pop().decode())} (pid {pid})")
-
-
-def quiet_udisk_writers() -> None:
-    try:
-        os.chdir("/")
-    except OSError:
-        pass
-
-    for name in FIRST_KILL_PROCESSES:
-        kill_process(name, "-9")
-    kill_scripts(UDISK_WRITER_SCRIPTS)
-
-    service_control("stop", SERVICE_TARGETS)
-
-    for name in UDISK_WRITER_PROCESSES:
-        kill_process(name)
-
-    subprocess.run(["sync"], check=True)
-
-
-# ---------------------------------------------------------------------------
-# Environment detection
-# ---------------------------------------------------------------------------
-
-def detect_rootfs_env() -> str:
-    """'custom' if /etc/.k2_custom exists, else 'stock'."""
-    return "custom" if CUSTOM_ROOTFS_SENTINEL.exists() else "stock"
-
-
-def detect_kernel_env() -> str:
-    """'custom' if running kernel carries the -k2jt marker, else 'stock'."""
-    return "custom" if CUSTOM_KERNEL_MARKER in os.uname().release else "stock"
-
-
-def detect_running_env() -> str:
-    """Return the running env only if kernel and rootfs agree; else abort."""
-    rootfs_env = detect_rootfs_env()
-    kernel_env = detect_kernel_env()
-    if rootfs_env != kernel_env:
-        raise SystemExit(
-            f"DESYNC: kernel is '{kernel_env}' (uname={os.uname().release}) but "
-            f"rootfs is '{rootfs_env}' (sentinel {CUSTOM_ROOTFS_SENTINEL}"
-            f"{' present' if CUSTOM_ROOTFS_SENTINEL.exists() else ' absent'}).\n"
-            f"  Refusing to swap. Restore a matching raw U-Boot env snapshot "
-            f"for the boot/rootfs partition pair, then reboot."
-        )
-    return rootfs_env
-
-
-def detect_active_slot() -> str:
-    """Return 'A' or 'B' based on /proc/cmdline root=."""
-    with open("/proc/cmdline") as f:
-        cmdline = f.read()
-    if "root=/dev/mmcblk0p6" in cmdline:
-        return "A"
-    if "root=/dev/mmcblk0p7" in cmdline:
-        return "B"
-    raise SystemExit("cannot determine active partition slot from /proc/cmdline")
-
-
-def kernel_release_on_partition(partition_slot: str) -> str | None:
-    """Read the kernel release from the gzip zImage on an inactive boot partition."""
-    try:
-        with open(PARTITION_PAIRS[partition_slot]["boot"], "rb") as f:
-            hdr = f.read(2048)
-            if len(hdr) < 40 or not hdr.startswith(ANDROID_BOOT_MAGIC):
-                return None
-            kernel_size = struct.unpack_from("<I", hdr, 8)[0]
-            page_size = struct.unpack_from("<I", hdr, 36)[0]
-            if not 0 < kernel_size <= MAX_KERNEL_SIZE:
-                return None
-            if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
-                return None
-            f.seek(page_size)
-            kernel = f.read(kernel_size)
-    except OSError:
-        return None
-
-    start = kernel.find(GZIP_MAGIC)
-    while start >= 0:
-        try:
-            decomp = zlib.decompressobj(31)
-            buf = b""
-            for offset in range(start, len(kernel), 1 << 20):
-                buf += decomp.decompress(kernel[offset:offset + (1 << 20)])
-                idx = buf.find(LINUX_BANNER)
-                if idx >= 0 and buf.find(b" ", idx + len(LINUX_BANNER)) >= 0:
-                    rest = buf[idx + len(LINUX_BANNER):]
-                    return rest.split(b" ", 1)[0].decode(errors="replace")
-                buf = buf[-64:]
-                if decomp.eof:
-                    break
-        except zlib.error:
-            pass
-        start = kernel.find(GZIP_MAGIC, start + 1)
-    return None
-
-
-def rootfs_has_sentinel(partition_slot: str) -> bool | None:
-    """Mount an inactive rootfs read-only and check for the custom sentinel."""
-    dev = PARTITION_PAIRS[partition_slot]["root"]
-    try:
-        with open(dev, "rb") as f:
-            head = f.read(EXT_MAGIC_OFFSET + 2)
-    except OSError:
-        return None
-    if head[:4] == SQUASHFS_MAGIC:
-        fstype, opts = "squashfs", "ro"
-    elif head[EXT_MAGIC_OFFSET:EXT_MAGIC_OFFSET + 2] == EXT_MAGIC:
-        fstype, opts = "ext4", "ro,noload"
-    else:
-        return None
-
-    mnt = tempfile.mkdtemp(prefix="swap-probe-")
-    mounted = False
-    try:
-        mounted = subprocess.run(
-            ["mount", "-t", fstype, "-o", opts, dev, mnt],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0
-        if not mounted:
-            return None
-        return (Path(mnt) / CUSTOM_ROOTFS_SENTINEL.relative_to("/")).exists()
-    finally:
-        if os.path.ismount(mnt):
-            umount = subprocess.run(["umount", mnt], capture_output=True, text=True)
-            if umount.returncode != 0:
-                raise SystemExit(
-                    f"could not unmount probe of {dev} at {mnt}: "
-                    f"{umount.stderr.strip() or umount.returncode}. Refusing to swap."
-                )
-        os.rmdir(mnt)
-
-
-def require_target_installed(to_slot: str, from_partition_slot: str, to_partition_slot: str) -> None:
-    """Refuse unless the target slot holds the firmware its env snapshot claims."""
-    if to_slot == "custom":
-        fix = f"Rerun the installer to reinstall {firmware_label(to_slot)}."
-    else:
-        fix = (
-            f"Creality firmware is no longer intact on boot{to_partition_slot}/"
-            f"rootfs{to_partition_slot}; restore it before swapping."
-        )
-    if to_partition_slot == from_partition_slot:
-        raise SystemExit(
-            f"slot '{to_slot}' points at rootfs{to_partition_slot}, which is the running slot. "
-            f"A firmware update most likely overwrote it. {fix}"
-        )
-
-    release = kernel_release_on_partition(to_partition_slot)
-    sentinel = rootfs_has_sentinel(to_partition_slot)
-    if release is None or sentinel is None:
-        raise SystemExit(
-            f"could not read boot{to_partition_slot}/rootfs{to_partition_slot} markers "
-            f"(kernel={release!r}, sentinel={sentinel!r}). {fix}"
-        )
-
-    kernel_env = "custom" if CUSTOM_KERNEL_MARKER in release else "stock"
-    rootfs_env = "custom" if sentinel else "stock"
-    if kernel_env != to_slot or rootfs_env != to_slot:
-        raise SystemExit(
-            f"boot{to_partition_slot} kernel is '{kernel_env}' ({release}) and "
-            f"rootfs{to_partition_slot} is '{rootfs_env}', expected '{to_slot}'. {fix}"
-        )
-
-
-def firmware_label(env_name: str) -> str:
-    if env_name == "stock":
-        version = read_fw_env("version")
-        return f"Creality firmware {version}" if version else "Creality firmware"
-    return "Jacobean's firmware"
-
-
-def confirm_swap(from_slot: str, from_partition_slot: str, to_slot: str, to_partition_slot: str) -> None:
-    print()
-    log_status("Running", f"{firmware_label(from_slot)} on slot {from_partition_slot}")
-    log_status("Switching to", f"{firmware_label(to_slot)} on slot {to_partition_slot}")
-    print()
-    log("The printer reboots when the swap is done.")
-
-    try:
-        answer = input("\n  \033[36m›\033[0m Switch now? [y/N]: ").strip().lower()
-    except EOFError:
-        answer = ""
-
-    if answer not in {"y", "yes"}:
-        raise SystemExit("swap cancelled")
+        return P14_CUSTOM_MOUNT
+    if not UDISK.is_mount():
+        raise SystemExit(f"{UDISK} is not mounted")
+    return UDISK
 
 
 def reboot_device() -> None:
-    section("Rebooting")
     subprocess.run(["sync"], check=True)
     subprocess.run(["reboot"], check=True)
 
 
 # ---------------------------------------------------------------------------
-# Raw U-Boot env snapshots
+# Environment & slot detection
+# ---------------------------------------------------------------------------
+
+def detect_running_env() -> str:
+    return "custom" if CUSTOM_ROOTFS_SENTINEL.exists() else "stock"
+
+
+def detect_stock_slot(cmdline: str | None = None) -> str:
+    if cmdline is None:
+        cmdline = Path("/proc/cmdline").read_text(encoding="utf-8", errors="replace")
+    if "root=/dev/mmcblk0p6" in cmdline:
+        return "A"
+    if "root=/dev/mmcblk0p7" in cmdline:
+        return "B"
+    raise SystemExit("cannot determine active Creality slot from /proc/cmdline")
+
+
+@contextmanager
+def firmware_lock(p14: Path):
+    lock_dir = p14 / ".k2-images"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    handle = (lock_dir / ".lock").open("w")
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        handle.close()
+
+
+def detect_running_slot(backing_file: Path = Path("/sys/block/loop0/loop/backing_file")) -> int | None:
+    """Return active custom slot (0 or 1) from loop0's SquashFS backing file."""
+    try:
+        text = backing_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    for slot in (0, 1):
+        if f"/.k2-images/{slot}/rootfs.sqsh" in text:
+            return slot
+    return None
+
+
+def read_saved_custom_slot(p14: Path) -> int:
+    path = p14 / ".k2-images" / SLOT_STATE_FILE
+    if not path.is_file():
+        raise SystemExit(
+            f"missing custom slot state {path} (rerun the installer)"
+        )
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if raw not in ("0", "1"):
+        raise SystemExit(
+            f"invalid custom slot state {raw!r} in {path} (rerun the installer)"
+        )
+    return int(raw)
+
+
+def write_saved_custom_slot(p14: Path, slot: int) -> None:
+    write_blob_file(p14 / ".k2-images" / SLOT_STATE_FILE, f"{slot}\n".encode())
+
+
+# ---------------------------------------------------------------------------
+# Raw redundant U-Boot env (p2 / p3)
 # ---------------------------------------------------------------------------
 
 def env_crc(blob: bytes | bytearray) -> int:
     return binascii.crc32(blob[5:]) & 0xFFFFFFFF
-
-
-def parse_env_blob(blob: bytes) -> dict:
-    if len(blob) != ENV_SIZE:
-        raise ValueError(f"env blob is {len(blob)} bytes, expected {ENV_SIZE}")
-    stored_crc = struct.unpack("<I", blob[:4])[0]
-    computed_crc = env_crc(blob)
-    values = {}
-    for raw in blob[5:].split(b"\0"):
-        if not raw:
-            break
-        text = raw.decode(errors="replace")
-        if "=" in text:
-            key, value = text.split("=", 1)
-            values[key] = value
-    return {
-        "stored_crc": f"{stored_crc:08x}",
-        "computed_crc": f"{computed_crc:08x}",
-        "valid_crc": stored_crc == computed_crc,
-        "flag": blob[4],
-        "values": values,
-        "sha256": hashlib.sha256(blob).hexdigest(),
-    }
 
 
 def env_entries(blob: bytes) -> list[tuple[str, str]]:
@@ -519,51 +218,52 @@ def env_entries(blob: bytes) -> list[tuple[str, str]]:
     return entries
 
 
-def env_summary(device: str, info: dict) -> dict:
-    values = info["values"]
+def parse_env_blob(blob: bytes) -> dict:
+    if len(blob) != ENV_SIZE:
+        raise ValueError(f"env blob is {len(blob)} bytes, expected {ENV_SIZE}")
+    stored_crc = struct.unpack("<I", blob[:4])[0]
+    computed_crc = env_crc(blob)
     return {
-        "device": device,
-        "sha256": info["sha256"],
-        "flag": info["flag"],
-        "valid_crc": info["valid_crc"],
-        "boot_partition": values.get("boot_partition"),
-        "root_partition": values.get("root_partition"),
-        "loglevel": values.get("loglevel"),
+        "stored_crc": f"{stored_crc:08x}",
+        "computed_crc": f"{computed_crc:08x}",
+        "valid_crc": stored_crc == computed_crc,
+        "flag": blob[4],
+        "values": dict(env_entries(blob)),
     }
 
 
-def require_partition_slot(partition_slot: str, label: str) -> str:
-    if partition_slot not in PARTITION_PAIRS:
-        raise SystemExit(f"{label} has unknown partition slot '{partition_slot}'")
-    return partition_slot
+def build_env_blob(base_blob: bytes, updates: dict[str, str | None], flag: int) -> bytes:
+    """Return a new ENV_SIZE blob derived from base_blob with key updates/removals."""
+    entries = []
+    seen = set()
+    for key, value in env_entries(base_blob):
+        if key in updates:
+            new_val = updates[key]
+            if new_val is not None:
+                entries.append((key, new_val))
+            seen.add(key)
+        else:
+            entries.append((key, value))
+    for key, new_val in updates.items():
+        if key not in seen and new_val is not None:
+            entries.append((key, new_val))
+
+    payload = b"\0".join(f"{k}={v}".encode() for k, v in entries) + b"\0\0"
+    if len(payload) > ENV_SIZE - 5:
+        raise SystemExit("U-Boot env overflow")
+    blob = bytearray(ENV_SIZE)
+    blob[4] = flag & 0xFF
+    blob[5:5 + len(payload)] = payload
+    struct.pack_into("<I", blob, 0, env_crc(blob))
+    return bytes(blob)
 
 
-def env_validation_problems(info: dict, partition_slot: str) -> list[str]:
-    partition_slot = require_partition_slot(partition_slot, "env validation")
-    pair = PARTITION_PAIRS[partition_slot]
-    values = info["values"]
-    problems = []
-    if not info["valid_crc"]:
-        problems.append(
-            f"CRC invalid stored={info['stored_crc']} computed={info['computed_crc']}"
-        )
-    if values.get("boot_partition") != pair["boot_env"]:
-        problems.append(
-            f"boot_partition={values.get('boot_partition')!r}, "
-            f"expected {pair['boot_env']!r}"
-        )
-    if values.get("root_partition") != pair["root_env"]:
-        problems.append(
-            f"root_partition={values.get('root_partition')!r}, "
-            f"expected {pair['root_env']!r}"
-        )
-    return problems
-
-
-def validate_env_info(info: dict, partition_slot: str, label: str) -> None:
-    problems = env_validation_problems(info, partition_slot)
-    if problems:
-        raise SystemExit(f"{label} env validation failed: " + "; ".join(problems))
+def restamp_env_blob(base_blob: bytes, flag: int) -> bytes:
+    """Return base_blob verbatim with only the rolling flag byte and CRC updated."""
+    blob = bytearray(base_blob)
+    blob[4] = flag & 0xFF
+    struct.pack_into("<I", blob, 0, env_crc(blob))
+    return bytes(blob)
 
 
 def read_env_device(name: str) -> bytes:
@@ -575,17 +275,7 @@ def read_env_device(name: str) -> bytes:
 
 
 def write_env_device(name: str, blob: bytes) -> None:
-    info = parse_env_blob(blob)
-    if not info["valid_crc"]:
-        raise SystemExit(f"refusing to write invalid env blob to {ENV_DEVICES[name]}")
     with ENV_DEVICES[name].open("r+b") as f:
-        f.write(blob)
-        f.flush()
-        os.fsync(f.fileno())
-
-
-def write_blob_file(path: Path, blob: bytes) -> None:
-    with path.open("wb") as f:
         f.write(blob)
         f.flush()
         os.fsync(f.fileno())
@@ -602,251 +292,105 @@ def read_env_blobs() -> tuple[dict[str, bytes], dict[str, dict]]:
 
 
 def select_current_env(infos: dict[str, dict], label: str) -> tuple[str, dict]:
-    valid = {
-        name: info
-        for name, info in infos.items()
-        if info["valid_crc"]
-    }
+    valid = {name: info for name, info in infos.items() if info["valid_crc"]}
     if not valid:
         raise SystemExit(f"{label} has no CRC-valid env sectors")
     if len(valid) == 1:
         name = next(iter(valid))
         return name, valid[name]
-
-    p2 = valid["p2"]
-    p3 = valid["p3"]
+    p2, p3 = valid["p2"], valid["p3"]
     if p2["flag"] == p3["flag"]:
-        return "p2", p2  # U-Boot convention: p2 tiebreaker
+        return "p2", p2
     diff = (p2["flag"] - p3["flag"]) & 0xFF
-    return ("p2", p2) if diff < 128 else ("p3", p3)
+    if 0 < diff < 128:
+        return "p2", p2
+    return "p3", p3
 
 
-def inactive_env_device(current_device: str) -> str:
-    if current_device == "p2":
-        return "p3"
-    if current_device == "p3":
-        return "p2"
-    raise SystemExit(f"unknown env device '{current_device}'")
-
-
-def build_env_blob(source_blob: bytes, updates: dict[str, str], label: str) -> bytes:
-    seen = set()
-    rebuilt = bytearray()
-    for key, value in env_entries(source_blob):
-        if key in updates:
-            value = updates[key]
-        seen.add(key)
-        rebuilt.extend(f"{key}={value}".encode())
-        rebuilt.append(0)
-
-    for key, value in updates.items():
-        if key not in seen:
-            rebuilt.extend(f"{key}={value}".encode())
-            rebuilt.append(0)
-
-    rebuilt.append(0)
-    payload_size = ENV_SIZE - 5
-    if len(rebuilt) > payload_size:
-        raise SystemExit(f"{label} env does not fit in {ENV_SIZE:#x} bytes")
-
-    data = bytearray(ENV_SIZE)
-    data[4] = source_blob[4]
-    data[5:5 + len(rebuilt)] = rebuilt
-    data[:4] = struct.pack("<I", env_crc(data))
-    return bytes(data)
-
-
-def normalize_env_for_slot(source_blob: bytes, partition_slot: str, label: str) -> tuple[bytes, dict]:
-    partition_slot = require_partition_slot(partition_slot, label)
-    pair = PARTITION_PAIRS[partition_slot]
-    source_info = parse_env_blob(source_blob)
-    if not source_info["valid_crc"]:
-        raise SystemExit(f"{label} source env has invalid CRC")
-    for key in ("boot_partition", "root_partition"):
-        if key not in source_info["values"]:
-            raise SystemExit(f"{label} source env is missing {key}")
-
-    normalized = build_env_blob(
-        source_blob,
-        {
-            "boot_partition": pair["boot_env"],
-            "root_partition": pair["root_env"],
-        },
-        label,
-    )
-    info = parse_env_blob(normalized)
-    validate_env_info(info, partition_slot, f"{label} normalized env")
-    return normalized, info
-
-
-def next_env_flag(current_flag: int) -> int:
-    return (current_flag + 1) & 0xFF
-
-
-def set_env_flag(blob: bytes, flag: int) -> bytes:
-    data = bytearray(blob)
-    data[4] = flag & 0xFF
-    data[:4] = struct.pack("<I", env_crc(data))
-    return bytes(data)
-
-
-def build_current_env_blob(
-    source_blob: bytes,
-    current_flag: int,
-    partition_slot: str,
-    label: str,
-) -> tuple[bytes, dict]:
-    updated, _normalized_info = normalize_env_for_slot(source_blob, partition_slot, label)
-    updated = set_env_flag(updated, next_env_flag(current_flag))
-    info = parse_env_blob(updated)
-    validate_env_info(info, partition_slot, f"{label} generated env")
-    return updated, info
-
-
-def write_new_current_env(
-    source_blob: bytes,
-    partition_slot: str,
-    label: str,
-) -> tuple[str, dict]:
-    _live_blobs, live_infos = read_env_blobs()
-    current_device, current_info = select_current_env(live_infos, f"{label} live env")
-    target_device = inactive_env_device(current_device)
-    target_blob, target_info = build_current_env_blob(
-        source_blob,
-        current_info["flag"],
-        partition_slot,
-        label,
-    )
-    write_env_device(target_device, target_blob)
-    subprocess.run(["sync"], check=True)
-    return target_device, target_info
-
-
-def verify_boot_env(partition_slot: str) -> None:
-    _blobs, infos = read_env_blobs()
-    _current_device, current_info = select_current_env(infos, "boot env verification")
-    validate_env_info(current_info, partition_slot, "boot env verification")
-
-
-# ---------------------------------------------------------------------------
-# Slot env helpers
-# ---------------------------------------------------------------------------
-
-def capture_env_to_slot(
-    slot_dir: Path,
-    env_type: str,
-    partition_slot: str,
-) -> tuple[str, dict]:
-    slot_dir.mkdir(parents=True, exist_ok=True)
-    partition_slot = require_partition_slot(partition_slot, f"{env_type} live env")
+def write_next_env(updates: dict[str, str | None], base_blob: bytes | None = None) -> tuple[str, dict]:
+    """Write an updated env blob atomically to the inactive redundant env partition."""
     blobs, infos = read_env_blobs()
-    current_device, current_info = select_current_env(infos, f"{env_type} live env")
-    normalized, normalized_info = normalize_env_for_slot(
-        blobs[current_device],
-        partition_slot,
-        f"{env_type} {current_device}",
-    )
-    write_blob_file(slot_dir / ENV_SNAPSHOT_FILE, normalized)
-    subprocess.run(["sync"], check=True)
-    return current_device, normalized_info
+    current_dev, current_info = select_current_env(infos, "live env")
+    target_dev = "p3" if current_dev == "p2" else "p2"
+    next_flag = (current_info["flag"] + 1) & 0xFF
+    src_blob = base_blob if base_blob is not None else blobs[current_dev]
+    new_blob = restamp_env_blob(src_blob, next_flag) if not updates else build_env_blob(src_blob, updates, next_flag)
+    write_env_device(target_dev, new_blob)
+    return target_dev, parse_env_blob(new_blob)
 
 
-def partition_slot_from_env(info: dict) -> str:
+def write_blob_file(path: Path, blob: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp"
+    with tmp.open("wb") as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(str(tmp), str(path))
+    _fsync_dir(path.parent)
+
+
+def stock_pair_from_env(info: dict) -> tuple[str, str, str] | None:
     bp = info["values"].get("boot_partition")
     rp = info["values"].get("root_partition")
-    for slot, pair in PARTITION_PAIRS.items():
+    for slot, pair in STOCK_PAIRS.items():
         if pair["boot_env"] == bp and pair["root_env"] == rp:
-            return slot
-    raise SystemExit(f"env has unrecognized partition pair {bp}/{rp}")
-
-
-def load_slot_env(slot_dir: Path, slot_name: str) -> tuple[bytes, dict, str]:
-    path = slot_dir / ENV_SNAPSHOT_FILE
-    if not path.exists():
-        raise SystemExit(f"slot '{slot_name}' is missing env snapshot {path.name}")
-    blob = path.read_bytes()
-    info = parse_env_blob(blob)
-    partition_slot = partition_slot_from_env(info)
-    validate_env_info(info, partition_slot, f"{slot_name} env")
-    return blob, info, partition_slot
-
-
-def restore_slot_env(slot_name: str) -> dict:
-    slot_dir = SLOTS_DIR / slot_name
-    blob, _info, partition_slot = load_slot_env(slot_dir, slot_name)
-    target_device, target_info = write_new_current_env(
-        blob,
-        partition_slot,
-        slot_name,
-    )
-    verify_boot_env(partition_slot)
-    return env_summary(target_device, target_info)
+            return slot, bp, rp
+    return None
 
 
 # ---------------------------------------------------------------------------
-# Live entry enumeration
+# Target validation
 # ---------------------------------------------------------------------------
 
-def gather_live_entries() -> list[Path]:
-    """Return top-level UDISK entries that are eligible to be moved."""
-    return [
-        entry for entry in sorted(UDISK.iterdir())
-        if entry.name not in MANAGED_UDISK_NAMES
-    ]
+def validate_custom_target(p14: Path, slot: int) -> None:
+    if not RV_DATA_DEV.exists():
+        raise SystemExit(f"missing kernel partition {RV_DATA_DEV}")
+    img = p14 / ".k2-images" / str(slot) / "rootfs.sqsh"
+    if not img.is_file():
+        raise SystemExit(f"missing custom rootfs image {img} (rerun the installer)")
+    custom_dir = p14 / ".slots" / "custom"
+    if not custom_dir.is_dir():
+        raise SystemExit(f"missing custom data directory {custom_dir} (rerun the installer)")
 
 
-# ---------------------------------------------------------------------------
-# Idempotent single-entry move helper
-# ---------------------------------------------------------------------------
-
-def move_entry_to_dir(src: Path, dest_dir: Path) -> None:
-    """Move src into dest_dir. Skip if destination already exists (idempotent)."""
-    dest = dest_dir / src.name
-    if dest.exists() or dest.is_symlink():
-        log_warn(f"skipping {src.name} — already at destination")
-        return
-    log(f"moving {src.name}")
-    shutil.move(str(src), str(dest_dir))
-
-
-def preflight_archive_moves(entries: list[Path], slot_dir: Path) -> None:
-    slot_dir.mkdir(parents=True, exist_ok=True)
-    problems = []
-    for entry in entries:
-        if entry.is_mount():
-            problems.append(f"{entry.name} is a mountpoint")
-    if problems:
-        raise SystemExit("live archive preflight failed: " + "; ".join(problems))
+def resolve_stock_target(p14: Path) -> tuple[bytes, str, dict]:
+    """Return (snapshot_blob, slot_letter, snapshot_values) from .slots/stock/env.bin."""
+    snap_path = p14 / ".slots" / "stock" / ENV_SNAPSHOT_FILE
+    if not snap_path.is_file():
+        raise SystemExit(f"missing Creality U-Boot env snapshot {snap_path}")
+    try:
+        blob = snap_path.read_bytes()
+        info = parse_env_blob(blob)
+    except Exception as exc:
+        raise SystemExit(f"could not read Creality U-Boot env snapshot {snap_path}: {exc}") from exc
+    if not info["valid_crc"]:
+        raise SystemExit(f"Creality U-Boot env snapshot {snap_path} has an invalid CRC")
+    pair = stock_pair_from_env(info)
+    if pair is None:
+        raise SystemExit(f"Creality U-Boot env snapshot {snap_path} has no valid stock slot")
+    return blob, pair[0], info["values"]
 
 
-# ---------------------------------------------------------------------------
-# Archive / restore
-# ---------------------------------------------------------------------------
-
-def archive_live_to_slot(slot_name: str) -> None:
-    slot_dir = SLOTS_DIR / slot_name
-    partition_slot = detect_active_slot()
-    entries = gather_live_entries()
-    if not entries:
-        log("nothing to archive (UDISK root is empty)")
-    preflight_archive_moves(entries, slot_dir)
-    for entry in entries:
-        move_entry_to_dir(entry, slot_dir)
-    # Capture env last as commit
-    capture_env_to_slot(slot_dir, slot_name, partition_slot)
+def firmware_label(env_name: str, live_values: dict | None = None) -> str:
+    if env_name == "stock":
+        version = (live_values or {}).get("version")
+        return f"Creality firmware {version}" if version else "Creality firmware"
+    return "Jacobean's firmware"
 
 
-def restore_slot_to_live(slot_name: str) -> None:
-    slot_dir = SLOTS_DIR / slot_name
-    entries = [
-        e for e in sorted(slot_dir.iterdir())
-        if e.name not in PROTECTED_SLOT_FILES
-    ]
-    if not entries:
-        log(f"slot '{slot_name}' is empty")
-    for entry in entries:
-        move_entry_to_dir(entry, UDISK)
-    subprocess.run(["sync"], check=True)
+def confirm_swap(from_desc: str, to_desc: str) -> None:
+    print()
+    log_status("Running", from_desc)
+    log_status("Switching to", to_desc)
+    print()
+    log("The printer reboots when the swap is done.")
+    try:
+        answer = input("\n  \033[36m›\033[0m Switch now? [Y/n]: ").strip().lower()
+    except EOFError:
+        answer = "n"
+    if answer not in {"", "y", "yes"}:
+        raise SystemExit("swap cancelled")
 
 
 # ---------------------------------------------------------------------------
@@ -950,18 +494,14 @@ def _sync_boot_logo_in_dir(mnt: Path, to_slot: str) -> bool:
         if logo_valid:
             os.replace(str(logo), str(backup))
             changed = True
-            log("hid Creality boot logo")
         elif _path_present(logo):
             if backup_valid:
                 logo.unlink()
                 changed = True
-                log("removed invalid bootlogo.bmp (kept Creality backup)")
             else:
                 log_warn(f"{BOOT_LOGO_FILE} is not a valid BMP and no backup exists; leaving untouched")
                 return False
-        elif backup_valid:
-            log("Creality boot logo already hidden")
-        else:
+        elif not backup_valid:
             log_warn(f"{BOOT_LOGO_FILE} not found on boot-resource; skipping")
             return False
     elif to_slot == "stock":
@@ -969,11 +509,9 @@ def _sync_boot_logo_in_dir(mnt: Path, to_slot: str) -> bool:
             if _path_present(backup):
                 backup.unlink()
                 changed = True
-            log("Creality boot logo already present")
         elif backup_valid:
             os.replace(str(backup), str(logo))
             changed = True
-            log("restored Creality boot logo")
         else:
             log_warn(f"{BOOT_LOGO_BACKUP_FILE} not found on boot-resource; skipping")
             return False
@@ -1047,115 +585,115 @@ def sync_boot_logo(to_slot: str) -> bool:
 
 def cmd_status(_args: argparse.Namespace) -> None:
     require_root()
-    require_udisk()
-
     kernel = os.uname().release
-    kernel_env = detect_kernel_env()
-    rootfs_env = detect_rootfs_env()
-    try:
-        active_slot = detect_active_slot()
-    except SystemExit:
-        active_slot = "?"
+    running_env = detect_running_env()
+    p14 = p14_root(running_env)
 
     header("Swap status")
     print()
-    print(f"  Kernel              : {kernel}  \033[1m[{kernel_env}]\033[0m")
-    print(
-        f"  Rootfs sentinel     : {CUSTOM_ROOTFS_SENTINEL} "
-        f"{'present' if CUSTOM_ROOTFS_SENTINEL.exists() else 'absent'}  "
-        f"\033[1m[{rootfs_env}]\033[0m"
-    )
-    print(f"  Active partition    : slot {active_slot}")
-    if kernel_env != rootfs_env:
-        print(
-            f"  \033[1;31mDESYNC\033[0m  kernel={kernel_env} rootfs={rootfs_env} — "
-            f"swap disabled until realigned"
-        )
+    print(f"  Kernel              : {kernel}")
+    if running_env == "custom":
+        slot = detect_running_slot()
+        print(f"  Running environment : \033[1;32mcustom\033[0m (slot {slot})")
     else:
-        print(f"  Running environment : \033[1;32m{kernel_env}\033[0m")
+        try:
+            slot = detect_stock_slot()
+        except SystemExit:
+            slot = "?"
+        print(f"  Running environment : \033[1;32mstock\033[0m (slot {slot})")
 
-    if not SLOTS_DIR.exists():
-        print("\n  No slots available.")
-        print()
-        return
+    try:
+        _, infos = read_env_blobs()
+        cur_dev, cur_info = select_current_env(infos, "live env")
+        vals = cur_info["values"]
+        print(
+            f"  Next boot (U-Boot)  : {cur_dev} flag={cur_info['flag']} "
+            f"boot={vals.get('boot_partition', '?')} slot={vals.get('k2_slot', '-')}"
+        )
+    except SystemExit as exc:
+        print(f"  Next boot (U-Boot)  : \033[31merror: {exc}\033[0m")
 
     print()
-    for entry in sorted(SLOTS_DIR.iterdir()):
-        if not entry.is_dir():
-            continue
-        slot_dir = entry
-        env_path = slot_dir / ENV_SNAPSHOT_FILE
-        if env_path.exists():
-            try:
-                _blob, info, partition_slot = load_slot_env(slot_dir, slot_dir.name)
-                crc = "ok" if info["valid_crc"] else "bad-crc"
-                boot = info["values"].get("boot_partition", "?")
-                root = info["values"].get("root_partition", "?")
-                flag = info["flag"]
-                mtime = datetime.datetime.fromtimestamp(
-                    env_path.stat().st_mtime
-                ).isoformat(timespec="seconds")
-                print(
-                    f"  \033[1m{slot_dir.name}\033[0m  partition={partition_slot}  "
-                    f"env={crc}  flag={flag}  {boot}/{root}  archived={mtime}"
-                )
-            except SystemExit as exc:
-                print(f"  \033[1m{slot_dir.name}\033[0m  \033[31merror: {exc}\033[0m")
-        else:
-            print(f"  \033[1m{slot_dir.name}\033[0m  (no env.bin)")
+    for slot in (0, 1):
+        img = p14 / ".k2-images" / str(slot) / "rootfs.sqsh"
+        status = f"{img.stat().st_size // (1024 * 1024)} MiB" if img.is_file() else "empty"
+        print(f"  custom slot {slot}       : {status}")
+    snap = p14 / ".slots" / "stock" / ENV_SNAPSHOT_FILE
+    if snap.is_file():
+        mtime = datetime.datetime.fromtimestamp(snap.stat().st_mtime).isoformat(timespec="seconds")
+        print(f"  stock env snapshot  : present ({mtime})")
+    else:
+        print("  stock env snapshot  : absent")
     print()
 
 
 def cmd_swap(args: argparse.Namespace) -> None:
-    header("Jacobean's K2 Plus Firmware Swap")
+    header("Jacobean's K2 Firmware Swap")
     require_root()
-    require_udisk()
 
-    from_slot = detect_running_env()
-    from_partition_slot = detect_active_slot()
+    from_env = detect_running_env()
+    p14 = p14_root(from_env)
+    with firmware_lock(p14):
+        _run_swap(args, from_env, p14)
 
-    to_slot = "custom" if from_slot == "stock" else "stock"
-    target_dir = SLOTS_DIR / to_slot
-    if not target_dir.exists():
-        raise SystemExit(
-            f"slot '{to_slot}' does not exist at {target_dir}. "
-            f"Run the installer to set up {firmware_label(to_slot)} first."
+
+def _run_swap(args: argparse.Namespace, from_env: str, p14: Path) -> None:
+    blobs, infos = read_env_blobs()
+    live_dev, live_info = select_current_env(infos, "live env")
+    live_vals = live_info["values"]
+
+    if from_env == "stock":
+        stock_slot = detect_stock_slot()
+        pair = STOCK_PAIRS[stock_slot]
+        if (
+            live_vals.get("boot_partition") != pair["boot_env"]
+            or live_vals.get("root_partition") != pair["root_env"]
+        ):
+            raise SystemExit(
+                f"live U-Boot env ({live_vals.get('boot_partition')}/{live_vals.get('root_partition')}) "
+                f"does not match running stock slot {stock_slot} ({pair['boot_env']}/{pair['root_env']})"
+            )
+        target_slot = read_saved_custom_slot(p14)
+        validate_custom_target(p14, target_slot)
+
+        target_desc = firmware_label("custom")
+        if not args.yes:
+            confirm_swap(firmware_label("stock", live_vals), target_desc)
+
+        write_blob_file(p14 / ".slots" / "stock" / ENV_SNAPSHOT_FILE, blobs[live_dev])
+        write_next_env(
+            {
+                "boot_partition": RV_DATA_PARTITION_NAME,
+                "root_partition": pair["root_env"],
+                "boot_normal": custom_boot_normal(target_slot),
+                "loglevel": "4",
+                "k2_slot": str(target_slot),
+            },
+            base_blob=blobs[live_dev],
         )
-    if not (target_dir / ENV_SNAPSHOT_FILE).exists():
-        raise SystemExit(
-            f"slot '{to_slot}' exists but is missing env.bin — may be corrupt. "
-            f"Rerun the installer to reinitialize."
-        )
+        sync_boot_logo("custom")
+    else:
+        if stock_pair_from_env(live_info) is not None:
+            raise SystemExit("swap to Creality firmware is already pending; reboot to apply")
+        env_slot = live_vals.get("k2_slot")
+        if env_slot not in ("0", "1"):
+            raise SystemExit(f"cannot determine active custom slot from U-Boot env (k2_slot={env_slot!r})")
+        save_slot = int(env_slot)
+        snap_blob, _stock_slot, snap_vals = resolve_stock_target(p14)
 
-    _to_blob, _to_info, to_partition_slot = load_slot_env(target_dir, to_slot)
-    require_target_installed(to_slot, from_partition_slot, to_partition_slot)
+        target_desc = firmware_label("stock", snap_vals)
+        if not args.yes:
+            confirm_swap(firmware_label("custom"), target_desc)
 
-    if not args.yes:
-        confirm_swap(from_slot, from_partition_slot, to_slot, to_partition_slot)
+        write_saved_custom_slot(p14, save_slot)
+        write_next_env({}, base_blob=snap_blob)
+        sync_boot_logo("stock")
 
-    with step("Stopping UDISK writers", "UDISK writers stopped"):
-        quiet_udisk_writers()
-
-    with step(f"Archiving live environment to slot '{from_slot}'", f"Archived to slot '{from_slot}'"):
-        archive_live_to_slot(from_slot)
-
-    with step(f"Restoring slot '{to_slot}' to live", f"Slot '{to_slot}' restored"):
-        restore_slot_to_live(to_slot)
-
-    with step(f"Restoring U-Boot env snapshot for '{to_slot}'", "U-Boot env restored"):
-        restore_slot_env(to_slot)
-
-    logo_title = (
-        "Hiding Creality boot logo"
-        if to_slot == "custom"
-        else "Restoring Creality boot logo"
-    )
-    with step(logo_title, "Creality boot logo checked"):
-        sync_boot_logo(to_slot)
-
-    success("Swap complete")
-    if not args.no_reboot:
-        time.sleep(2)
+    if args.no_reboot:
+        success(f"Switched to {target_desc}")
+    else:
+        success(f"Switched to {target_desc}, rebooting...")
+        time.sleep(1)
         reboot_device()
 
 
@@ -1166,24 +704,11 @@ def cmd_swap(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="swap",
-        description="K2 UDISK environment slot manager",
+        description="K2 dedicated-slot environment switcher",
     )
-    parser.add_argument(
-        "--no-reboot",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--nested",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--yes",
-        "-y",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
+    parser.add_argument("--no-reboot", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--nested", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--yes", "-y", action="store_true", help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command")
     subparsers.add_parser("status", help="show running env and available slots")
     args = parser.parse_args()

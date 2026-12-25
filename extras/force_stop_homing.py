@@ -17,7 +17,7 @@ class ForceStopHoming:
         )
 
     def _get_runtime_state(self):
-        toolhead = self.printer.lookup_object("toolhead")
+        toolhead = self.printer.lookup_object("toolhead", None)
         homing = self.printer.lookup_object("homing", None)
         homing_active = bool(
             homing is not None
@@ -34,6 +34,11 @@ class ForceStopHoming:
         homing, drip_active, homing_active = self._get_runtime_state()
         gcode = self.printer.lookup_object("gcode")
         if homing_active:
+            # Otherwise a calibration takes the abort for a failed try and
+            # homes again.
+            calibration = self.printer.lookup_object("calibration", None)
+            if calibration is not None:
+                calibration.stop()
             try:
                 result = homing.request_homing_abort(
                     reason="Webhook force-stop aborted homing",

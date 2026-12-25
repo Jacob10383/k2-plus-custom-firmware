@@ -31,10 +31,11 @@ EXTERNAL_PROFILE_KEY = "external"
 # docs/box-status-api.md in the firmware repo). API_VERSION changes only on a
 # break clients must handle; API_REVISION on every additive schema change.
 API_VERSION = 1
-API_REVISION = 6
+API_REVISION = 7
 # A BOX_PRINT_MAP map is dropped if no print file loads within this time.
 NEXT_PRINT_MAP_TIMEOUT = 600.0
 SAFE_WIDGET_COMMANDS = frozenset((
+    "BOX_PURGE",
     "_BOX_SLOT_SET",
     "_BOX_SLOT_CLEAR",
     "_BOX_MATERIAL_SET",
@@ -82,10 +83,9 @@ PATH_RETRACT_TIMEOUT = 45.0
 BUFFER_RETRACT_TIMEOUT = 7.0
 
 UNLOAD_RETRACT_MM = 25.0
-UNLOAD_CLEAR_MIN_MM = 50.0
-UNLOAD_RETRY_MM = 25.0
-UNLOAD_RETRIES = 3
-ENCODER_CLEAR_MM = 20.0
+UNLOAD_PASSES = 8
+UNLOAD_STOPPED_MM = 10.0  # a pass that moves less is out of the gears
+UNLOAD_PUSH_MM = 50.0  # long enough to overlap the start of the CFS pull
 
 # The CFS refills the buffer in ~25-30mm chunks, so any single refill moves
 # the encoder past this and proves filament is flowing.
@@ -174,7 +174,7 @@ class _VirtualSDGCodeObserver:
     def __getattr__(self, name):
         return getattr(self.delegate, name)
 
-    def run_script(self, script):
+    def run_script(self, script, *args, **kwargs):
         held = False
         if self.enabled:
             owner = self.owner
@@ -192,7 +192,7 @@ class _VirtualSDGCodeObserver:
             self.sd.set_file_position(self.sd.file_position)
             return None
         try:
-            return self.delegate.run_script(script)
+            return self.delegate.run_script(script, *args, **kwargs)
         except self.delegate.error:
             # The print ends; let on_error_gcode through.
             self.owner.cancel_runout_defer()
@@ -589,6 +589,8 @@ class Box:
         self.cut_velocity = config.getfloat(
             "cut_velocity", 30000.0, above=0.0)
         self.cut_accel = config.getfloat("cut_accel", 7500.0, above=0.0)
+        self.cut_strokes = config.getint(
+            "cut_strokes", 1, minval=1, maxval=5)
         self.retract_velocity = config.getfloat(
             "retract_velocity", 3000.0, above=0.0)
         self.external_feed_velocity = config.getfloat(
@@ -726,6 +728,8 @@ class Box:
             ("BOX_LOAD", self.cmd_load,
              "Feed SLOT to the printhead only; no unload, heating, or purge"),
             ("BOX_UNLOAD", self.cmd_unload, "Fully unload the active filament"),
+            ("BOX_PURGE", self.change_engine.purge,
+             "Purge LENGTH mm of the loaded filament; idle or paused"),
             ("BOX_DEBUG", self.cmd_debug, "Show complete box diagnostics"),
             ("BOX_BUFFER_RETRACT", self.cmd_buffer_retract,
              "Run the CFS buffer retract phase"),
@@ -2681,11 +2685,8 @@ class Box:
                 "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0")
 
     def move_to_wastebin(self):
-        toolhead = self.printer.lookup_object("toolhead")
-        homed = toolhead.get_status(
-            self.reactor.monotonic()).get("homed_axes", "")
         # Cleaning may run inside HOME_IF_NEEDED during Z homing.
-        if "x" not in homed or "y" not in homed:
+        if not self._xy_homed():
             self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
         zone = self._zone()
         position = zone.service_position()
@@ -2709,21 +2710,26 @@ class Box:
                     y=self.wastebin_y, velocity=self.travel_velocity)
             zone.service_move(x=self.wastebin_x, velocity=self.clean_velocity)
 
-    def filament_retry_motion(self, message):
-        toolhead = self.printer.lookup_object("toolhead")
-        homed = toolhead.get_status(
+    def _xy_homed(self):
+        homed = self.printer.lookup_object("toolhead").get_status(
             self.reactor.monotonic()).get("homed_axes", "")
-        if "x" not in homed or "y" not in homed:
+        return "x" in homed and "y" in homed
+
+    def filament_retry_motion(self, message):
+        if not self._xy_homed():
             return False
         self._info(self.gcode, message)
+        self._run_filament_retry_moves()
+        return True
+
+    def _run_filament_retry_moves(self):
         zone = self._zone()
         with self._clean_motion("_box_filament_retry"):
             self.move_to_wastebin()
             for move in self.filament_retry_moves:
                 zone.service_move(velocity=self.travel_velocity, **move)
             self.move_to_wastebin()
-            toolhead.wait_moves()
-        return True
+            self.printer.lookup_object("toolhead").wait_moves()
 
     def cut_filament(self, force=False):
         detected, sensor_error = self.get_filament_sensor_state()
@@ -2766,9 +2772,12 @@ class Box:
         for attempt in range(3):
             if attempt:
                 self._info(self.gcode, "Cut retry %d/3" % (attempt + 1))
-            zone.service_move(x=self.cut_x, velocity=self.cut_velocity)
-            toolhead.wait_moves()
-            zone.service_move(x=self.pre_cut_x, velocity=self.travel_velocity)
+            for stroke in range(1, self.cut_strokes + 1):
+                zone.service_move(x=self.cut_x, velocity=self.cut_velocity)
+                if stroke == self.cut_strokes:
+                    toolhead.wait_moves()  # only the last press is held
+                zone.service_move(
+                    x=self.pre_cut_x, velocity=self.travel_velocity)
             toolhead.wait_moves()
             if self._wait_cut_return(1.0):
                 returned = True
@@ -2985,11 +2994,7 @@ class Box:
         return True
 
     def tail_budget(self):
-        """Extruder travel left before a tail must have run out.
-
-        Counted from when this session first saw the tail. At zero the
-        loaded filament cannot be that tail, so it is dropped.
-        """
+        """Extruder travel left since this session first saw the tail."""
         tail = self.tail_slot
         if tail is None:
             return 0.0
@@ -3002,11 +3007,23 @@ class Box:
         travel = position - self.tail_baseline
         if self.tail_travel is not None:
             self.tail_travel = travel
-        remaining = TAIL_MAX_MM - travel
-        if remaining > 0.0:
-            return remaining
-        self.drop_tail()
-        return 0.0
+        return max(0.0, TAIL_MAX_MM - travel)
+
+    def _poll_tail(self, snap):
+        if self.tail_budget() > 0.0:
+            return
+        # A tail retains its loaded_slot even after the hub clears. Only
+        # trust the filtered lanes if this poll actually read the hub.
+        reply = self.box_replies.get(snap.path_box)
+        if reply is None or reply.downstream_mask is None:
+            return
+        if not self.real_lanes[snap.path_box]:
+            self.drop_tail()
+            return
+        self._forget_tail()
+        self._clear_runout_state()
+        if self.last_loaded_slot != snap.loaded_slot:
+            self.last_loaded_slot = snap.loaded_slot
 
     def tail_remaining(self):
         """Roughly how much tail is still to come, in mm, or None.
@@ -3550,7 +3567,7 @@ class Box:
                             self._watch_loaded_box_offline, snap)
             self._contained("snapped watch", self._watch_snapped, snap)
             if snap.filament_detected and self.tail_slot is not None:
-                self._contained("tail budget", self.tail_budget)
+                self._contained("tail budget", self._poll_tail, snap)
         self._contained("clog check", self._poll_clog, eventtime, snap)
         if eventtime - self.last_rfid_refresh >= RFID_REFRESH:
             self.last_rfid_refresh = eventtime
@@ -4090,151 +4107,167 @@ class Box:
                 "%s recovery did not reach verified loaded state" % self.slot_label(slot))
         return True
 
-    def physical_unload(self, allow_extruder_retract=True,
-                        fault_generation=None):
+    def _retract_extruder(self, distance):
+        self.gcode.run_script_from_command(
+            "SAVE_GCODE_STATE NAME=_box_unload_retract")
+        try:
+            self.gcode.run_script_from_command("M83")
+            self.gcode.run_script_from_command(
+                "G1 E-%.0f F%.0f" % (distance, self.retract_velocity))
+        finally:
+            self.gcode.run_script_from_command(
+                "RESTORE_GCODE_STATE NAME=_box_unload_retract MOVE=0")
+
+    def _back_out_of_gears(self, driver, fault_generation):
+        """Retract until the CFS odometer shows the filament stopped following."""
+        toolhead = self.printer.lookup_object("toolhead")
+        self._buffer_retract(driver, "before extruder retract")
+        previous = self._encoder(driver)
+        for attempt in range(UNLOAD_PASSES):
+            self.check_operation_abort(fault_generation)
+            self._retract_extruder(UNLOAD_RETRACT_MM)
+            toolhead.wait_moves()
+            self.check_operation_abort(fault_generation)
+            self._buffer_retract(driver, "after extruder retract")
+            current = self._encoder(driver)
+            moved = (None if previous is None or current is None
+                     else abs(current - previous))
+            detected, error = self.get_filament_sensor_state()
+            _klog("unload pass %d: extruder %.0f mm, CFS %s mm, sensor %s",
+                  attempt + 1, UNLOAD_RETRACT_MM,
+                  "?" if moved is None else "%.1f" % moved, error or detected)
+            if ((error is None and detected is False)
+                    or (moved is not None and moved < UNLOAD_STOPPED_MM)):
+                return
+            previous = current
+
+    def _pull_during_retry_moves(self, driver, local):
+        def pull(_eventtime):
+            # An exception escaping this callback would shut Klipper down.
+            try:
+                return driver.unload_path(
+                    local, timeout=PATH_RETRACT_TIMEOUT), None
+            except Exception as exc:
+                return None, exc
+
+        pulling = self.reactor.register_callback(pull)
+        try:
+            self._run_filament_retry_moves()
+        finally:
+            reply, error = pulling.wait()
+        if error is not None:
+            raise error
+        return reply
+
+    def physical_unload(self, fault_generation=None):
         if fault_generation is None:
             fault_generation = self.fault_generation
         self.check_operation_abort(fault_generation)
-        saved_gcode = False
-        retract_toolhead = None
         with self._operation(), self.printhead_sensor_off():
-            try:
-                live = self.read_live_state(include_topology=False)
-                self.check_operation_abort(fault_generation)
-                if live.loaded_slot in (-1, self.external_slot):
-                    return
-                if not self.is_physical_slot(live.loaded_slot):
-                    raise BoxError("CFS loaded-slot state is unavailable")
-                slot = live.loaded_slot
-                driver, address, local = self._driver_for_slot(slot)
-                if self.snapped_slot(live) == slot:
-                    self.snapped = slot
-                    raise BoxError(self._snapped_detail(slot))
-                # Only filament that reached the printhead spans the path.
-                full_unload = bool(live.filament_detected)
-                self._info(self.gcode, "Unloading %s" % self.slot_label(slot))
-                self._set_tracking(
-                    driver, address, None, "disable CFS tracking")
-                self.check_operation_abort(fault_generation)
-                unload_encoder_start = self._optional_encoder(driver)
-                self._require_reply(
-                    self._query_presence(address, driver), "unload slot query")
-                self.check_operation_abort(fault_generation)
+            live = self.read_live_state(include_topology=False)
+            self.check_operation_abort(fault_generation)
+            if live.loaded_slot in (-1, self.external_slot):
+                return
+            if not self.is_physical_slot(live.loaded_slot):
+                raise BoxError("CFS loaded-slot state is unavailable")
+            slot = live.loaded_slot
+            driver, address, local = self._driver_for_slot(slot)
+            if self.snapped_slot(live) == slot:
+                self.snapped = slot
+                raise BoxError(self._snapped_detail(slot))
+            # Only filament that reached the printhead spans the path.
+            full_unload = bool(live.filament_detected)
+            self._info(self.gcode, "Unloading %s" % self.slot_label(slot))
+            self._set_tracking(
+                driver, address, None, "disable CFS tracking")
+            self.check_operation_abort(fault_generation)
+            unload_encoder_start = self._optional_encoder(driver)
+            self._require_reply(
+                self._query_presence(address, driver), "unload slot query")
+            self.check_operation_abort(fault_generation)
 
-                if (allow_extruder_retract
-                        and live.filament_detected is not False
-                        and self._extruder_can_move()):
-                    self.gcode.run_script_from_command(
-                        "SAVE_GCODE_STATE NAME=_box_unload_retract")
-                    saved_gcode = True
-                    self.gcode.run_script_from_command("M83")
-                    retract_toolhead = self.printer.lookup_object("toolhead")
-                    self._buffer_retract(driver, "before extruder retract")
-                    total = 0.0
-                    previous_encoder = self._encoder(driver)
-                    for attempt in range(UNLOAD_RETRIES + 1):
-                        self.check_operation_abort(fault_generation)
-                        amount = UNLOAD_RETRACT_MM if attempt == 0 else UNLOAD_RETRY_MM
-                        self.gcode.run_script_from_command(
-                            "G1 E-%.0f F%.0f" % (
-                                amount, self.retract_velocity))
-                        retract_toolhead.wait_moves()
-                        self.check_operation_abort(fault_generation)
-                        total += amount
-                        self._buffer_retract(driver, "after extruder retract")
-                        current = self._encoder(driver)
-                        detected, error = self.get_filament_sensor_state()
-                        if error is None and detected is False:
-                            break
-                        if previous_encoder is not None and current is not None:
-                            delta = abs(current - previous_encoder)
-                            threshold = min(ENCODER_CLEAR_MM, amount * 0.8)
-                            if total >= UNLOAD_CLEAR_MIN_MM and delta < threshold:
-                                break
-                        previous_encoder = current
-                    self.check_operation_abort(fault_generation)
-                    self.gcode.run_script_from_command(
-                        "G1 E-%.0f F%.0f"
-                        % (UNLOAD_RETRACT_MM, self.retract_velocity))
-                    retract_toolhead.flush_step_generation()
-                    self.gcode.run_script_from_command(
-                        "RESTORE_GCODE_STATE NAME=_box_unload_retract MOVE=0")
-                    saved_gcode = False
-                path_total = self.path_length(address)
-                for attempt in range(2):
-                    operation = self.change_engine.running_operation()
-                    if operation is not None and path_total:
-                        # Nothing answers until the pull ends: estimate it.
-                        operation.step("unload", total_mm=path_total)
-                        operation.moving(
-                            0.0, path_total * UNLOAD_ESTIMATE_CAP,
-                            UNLOAD_ESTIMATE_RATE, estimated=True)
-                    try:
-                        path_reply = driver.unload_path(
-                            local, timeout=PATH_RETRACT_TIMEOUT)
-                    finally:
-                        if retract_toolhead is not None:
-                            retract_toolhead.wait_moves()
-                    stalled = (
-                        path_reply is not None and path_reply.status
-                        == box_protocol.STATUS_UNLOAD_MOTOR_BLOCKED)
-                    if stalled:
-                        motors = self._stalled_motors(address, driver)
-                        stall_detail = box_protocol.motor_stall_detail(
-                            address, motors)
-                    if not stalled or attempt:
-                        break
-                    if not self.filament_retry_motion(
-                            "%s stalled; moving the toolhead and trying again"
-                            % (box_protocol.stalled_motor_names(address, motors)
-                               or "Box motor")):
-                        break
-                    self.check_operation_abort(fault_generation)
-                    self._set_tracking(
-                        driver, address, None,
-                        "disable CFS tracking for unload retry")
-                    self.check_operation_abort(fault_generation)
-                    self._require_reply(
-                        self._query_presence(address, driver),
-                        "unload retry slot query")
-                    self.check_operation_abort(fault_generation)
-                if (path_reply is not None
-                        and path_reply.status
-                        == box_protocol.STATUS_UNLOAD_HUB_PE_TIMEOUT
-                        and self._snapped_in_retract(address, driver, local)):
-                    detail = self._snapped_detail(slot)
-                    self._record_command_fault(
-                        path_reply, "loaded-path retract", detail)
-                    self.snapped = slot
-                    raise BoxError(detail)
+            in_printhead = live.filament_detected is not False
+            if in_printhead and self._extruder_can_move():
+                # Until the unload finishes, a RESUME has to refill the hotend.
+                self.mark_hotend_feed_pending(slot)
+                self._back_out_of_gears(driver, fault_generation)
+                self.check_operation_abort(fault_generation)
+            path_total = self.path_length(address)
+            for attempt in range(2):
+                operation = self.change_engine.running_operation()
+                if operation is not None and path_total:
+                    # Nothing answers until the pull ends: estimate it.
+                    operation.step("unload", total_mm=path_total)
+                    operation.moving(
+                        0.0, path_total * UNLOAD_ESTIMATE_CAP,
+                        UNLOAD_ESTIMATE_RATE, estimated=True)
+                if in_printhead and self._extruder_can_move():
+                    self._retract_extruder(UNLOAD_PUSH_MM)
+                # Off after the push so the gears can't fight the pull; the
+                # next extruder move re-enables it.
+                self.gcode.run_script_from_command(
+                    "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0")
+                if attempt:
+                    path_reply = self._pull_during_retry_moves(driver, local)
+                else:
+                    path_reply = driver.unload_path(
+                        local, timeout=PATH_RETRACT_TIMEOUT)
+                stalled = (
+                    path_reply is not None and path_reply.status
+                    == box_protocol.STATUS_UNLOAD_MOTOR_BLOCKED)
                 if stalled:
-                    self._record_command_fault(
-                        path_reply, "loaded-path retract", stall_detail)
-                    raise BoxError(stall_detail)
-                self._require_reply(path_reply, "loaded-path retract")
+                    motors = self._stalled_motors(address, driver)
+                    stall_detail = box_protocol.motor_stall_detail(
+                        address, motors)
+                if not stalled or attempt or not self._xy_homed():
+                    break
+                self._info(
+                    self.gcode,
+                    "%s stalled; moving the toolhead and trying again"
+                    % (box_protocol.stalled_motor_names(address, motors)
+                       or "Box motor"))
                 self.check_operation_abort(fault_generation)
-                final = self._wait_for_state(
-                    -1, False, False, fault_generation=fault_generation)
-                if final.filament_sensor_error:
-                    raise BoxError(
-                        "Unable to verify unload: %s" % final.filament_sensor_error)
-                if final.filament_detected:
-                    raise BoxError(
-                        "CFS retracted the path but the printhead sensor still detects filament")
-                if final.loaded_slot != -1:
-                    raise BoxError(
-                        "CFS retracted the path but still reports loaded slot %s"
-                        % final.loaded_slot)
+                self._set_tracking(
+                    driver, address, None,
+                    "disable CFS tracking for unload retry")
                 self.check_operation_abort(fault_generation)
-                self.snapshot = replace(
-                    final, loaded_slot=-1, loaded_mask=0, tracking=False)
-                self.path_owner = None
-                self._clear_runout_state()
-                self.clear_hotend_feed_pending(slot)
-            finally:
-                if saved_gcode:
-                    self.gcode.run_script_from_command(
-                        "RESTORE_GCODE_STATE NAME=_box_unload_retract MOVE=0")
+                self._require_reply(
+                    self._query_presence(address, driver),
+                    "unload retry slot query")
+                self.check_operation_abort(fault_generation)
+            if (path_reply is not None
+                    and path_reply.status
+                    == box_protocol.STATUS_UNLOAD_HUB_PE_TIMEOUT
+                    and self._snapped_in_retract(address, driver, local)):
+                detail = self._snapped_detail(slot)
+                self._record_command_fault(
+                    path_reply, "loaded-path retract", detail)
+                self.snapped = slot
+                raise BoxError(detail)
+            if stalled:
+                self._record_command_fault(
+                    path_reply, "loaded-path retract", stall_detail)
+                raise BoxError(stall_detail)
+            self._require_reply(path_reply, "loaded-path retract")
+            self.check_operation_abort(fault_generation)
+            final = self._wait_for_state(
+                -1, False, False, fault_generation=fault_generation)
+            if final.filament_sensor_error:
+                raise BoxError(
+                    "Unable to verify unload: %s" % final.filament_sensor_error)
+            if final.filament_detected:
+                raise BoxError(
+                    "CFS retracted the path but the printhead sensor still detects filament")
+            if final.loaded_slot != -1:
+                raise BoxError(
+                    "CFS retracted the path but still reports loaded slot %s"
+                    % final.loaded_slot)
+            self.check_operation_abort(fault_generation)
+            self.snapshot = replace(
+                final, loaded_slot=-1, loaded_mask=0, tracking=False)
+            self.path_owner = None
+            self._clear_runout_state()
+            self.clear_hotend_feed_pending(slot)
         retracted = self._report_encoder_delta(
             driver, unload_encoder_start, "retracted")
         if retracted is not None:
@@ -4277,6 +4310,35 @@ class Box:
         self._require_reply(
             driver.unload_buffer(timeout=BUFFER_RETRACT_TIMEOUT),
             "buffer retract (%s)" % context)
+
+    def ensure_print_mode(self, slot, fault_generation):
+        with self._operation():
+            live = self.read_live_state(include_topology=False)
+            self.check_operation_abort(fault_generation)
+            if (self.is_physical_slot(live.loaded_slot)
+                    and live.loaded_slot != slot):
+                raise BoxError("Expected %s but %s is loaded" % (
+                    self.slot_label(slot), self.slot_label(live.loaded_slot)))
+            address, _local = self._address_slot(slot)
+            reply = self.box_replies.get(address)
+            if reply is None or reply.downstream_mask is None:
+                raise BoxError(
+                    "Cannot verify Box %d hub; try again." % address)
+            # A tail keeps its slot after clearing the hub. After a Klipper
+            # restart the CFS can still be in PRINT without a tracking owner.
+            if (not self.real_lanes[address]
+                    or live.state_code == box_protocol.BOX_STATE_PRINT):
+                return
+            # An unpaused print ignores this fault too: the extruder pulls the
+            # rest of the tail through on its own.
+            if (self.tail_slot == slot and live.status_code
+                    == box_protocol.STATUS_BUFFER_REFILL_STALLED):
+                return
+            if (not live.filament_detected
+                    or live.state_code != box_protocol.BOX_STATE_IDLE):
+                raise BoxError(
+                    "Cannot start tracking for %s" % self.slot_label(slot))
+            self.activate_tracking(slot)
 
     def activate_tracking(self, slot):
         driver, address, local = self._driver_for_slot(slot)

@@ -5,20 +5,20 @@
       "size": 22484
     },
     "box.py": {
-      "sha256": "f5b4fbf2b7c19a30a38300a23f788ff3f74c7e976d8a886c9507fa9e999365a1",
-      "size": 190103
+      "sha256": "b3858efa29cf883254d79005c33b28ac7dbc4a311a5f6ced7b85fd5f16cd213a",
+      "size": 192522
     },
     "box_addr.py": {
-      "sha256": "181b5f19a316fd736f94487796c8ff1ba4aa99d69d3b2c96d2f6bef6ef1797b6",
-      "size": 9806
+      "sha256": "cf0cb811d0d1a0a690e0955012e81d1e7cc08c6a7b5ce2a66fab38abdfb22ca8",
+      "size": 10059
     },
     "box_catalog.py": {
       "sha256": "0933c92ddee2068acf8364d7b00f29831fb898b1ab53489180d7d6a551a62faa",
       "size": 4588
     },
     "box_change.py": {
-      "sha256": "14b8266d2dbdc7eb557c76081a7c31ad44110f004df798bd35ee5383b0520201",
-      "size": 103135
+      "sha256": "f9df1d4a3357f651857c562f61c43a17b80ec74eedec38b21471abdb08e76e85",
+      "size": 105387
     },
     "box_gcode.py": {
       "sha256": "194937057c483406109303b2c7deffbd1cc72b09d4a9c8e89db2011f017433b7",
@@ -28,9 +28,13 @@
       "sha256": "5ec0960e4c0bbc4178351c8b2c4947c4c3ec4d4a3330df3f0a269e780d2e0379",
       "size": 29217
     },
+    "calibration.py": {
+      "sha256": "d4371935ba88137f185f867c32f2f493107057bc5930167b65004f41180b1f34",
+      "size": 9896
+    },
     "cartographer.py": {
-      "sha256": "ac787fe282f4dc2e64b3ebc4454332c4fd50ffdc0597d9e3935d6072e9572a2a",
-      "size": 62
+      "sha256": "3280d4b7aa91b4e41aa434cbaffd7210123def3d4d02ce1ac9b9809ec1c0756d",
+      "size": 773
     },
     "chamber_heater_circulation_fan.py": {
       "sha256": "9ceec4ce10fe6e266967842d83d9ffc406d48f220c79923c1c7cfea92e1a193b",
@@ -49,8 +53,8 @@
       "size": 10312
     },
     "force_stop_homing.py": {
-      "sha256": "78134fcf5dd32bf998c6e4a8daeb82978748b79c8bd6f316294d488f8c3f7ed5",
-      "size": 3441
+      "sha256": "552e4a16598785aa552134b67be014ddab7ef6ee8df567213000a8e4d95c2f09",
+      "size": 3698
     },
     "led_idle_manager.py": {
       "sha256": "6591ed4d449cdb90a9c18fdfcea8c48cd98597bb87aa649362f38fbfeaafe3a4",
@@ -65,32 +69,36 @@
       "size": 4541
     },
     "motor_control.py": {
-      "sha256": "c0d335da004f1100510adb09e67429512e9af5ae4b3fc00e0ab6f7bcd6e7e28f",
-      "size": 202748
+      "sha256": "827b3db7dbdc9fd57cb23870d36b50032f82cfc9cc7649cc53398cd0c5b36159",
+      "size": 204079
     },
     "motor_map.json": {
       "sha256": "5b764615173fa396cfe1d1fb600b0256685fc708fab6d274bd72ac2afc74537e",
       "size": 147218
     },
     "power_loss_recovery.py": {
-      "sha256": "3fec410cd2a3dddfe37a9897bc4e1c7094b4d3f01cbbb0a2953f008f3c30ee6d",
-      "size": 76655
+      "sha256": "b9691d8b7dcd16fe547073af9d78f8f0304dd7a3d26c8d845388ccb25310dba4",
+      "size": 77436
     },
     "print_control.py": {
-      "sha256": "a8376bad7aea3bc28867408ee434bd787edc7aa69b5a1de0ff299c32047ed1cc",
-      "size": 21478
+      "sha256": "ad4aed6e1c2227c09053a40f9a4c4fdbc35309efe49fa22594814db749697d77",
+      "size": 21611
+    },
+    "probe_selection.py": {
+      "sha256": "698725c46a54debf53daf19e29ef65eb00a8004543cd30357c4b712d06ad6f44",
+      "size": 8116
     },
     "prtouch.py": {
-      "sha256": "4b48a8881fa49cf361404009acf10f0dff72b16e768a061fa98a76f2a869c6b9",
-      "size": 46327
+      "sha256": "49071900a46034fd8c87500df4c9c2be5d1791986e915d4383826e9f2c020bd6",
+      "size": 46558
     },
     "ptc_power_limiter.py": {
       "sha256": "0fb1cf65edb1af2d85d4cddf7c08fe3a18562051bc438ba7afcd7018b57555ff",
       "size": 3584
     },
     "serial_485.py": {
-      "sha256": "b083beb457f12c46f613a7d0b17c68c545b3ade5d29b7adf83c6f4ccfe6a1fe6",
-      "size": 36881
+      "sha256": "da3756925b115b8b186481060a4d3d10d25c3031be09324e4cdc8373100d1851",
+      "size": 39937
     },
     "spoolman_location.py": {
       "sha256": "48accdf096bb046ed0e20319cbe353059f680a6708ea15c89dd27033891009f6",

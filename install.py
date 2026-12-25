@@ -2,21 +2,21 @@
 # Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import stat
-import struct
 import subprocess
 import sys
 import zipfile
 import time
 import traceback
 import urllib.request
-import binascii
 import collections
 from contextlib import contextmanager
 
@@ -35,35 +35,31 @@ RELEASE_REPO = "Jacob10383/k2-plus-custom-firmware"
 RELEASE_API_URL = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
 # Files taken from the published GitHub release, with their install labels.
 RELEASE_FILES = {
-    "rootfs.ext2": "root file system",
+    "rootfs.sqsh": "root file system",
     "kernel.img": "kernel",
     "swap": "swap utility",
 }
-HELIX_VERSION = "v1.1.3"
+HELIX_VERSION = "v1.1.5"
 HELIX_ARCHIVE = "helixscreen-k2.zip"
 HELIX_URL = (
     "https://github.com/prestonbrown/helixscreen/releases/download/"
     f"{HELIX_VERSION}/{HELIX_ARCHIVE}"
 )
-HELIX_SHA256 = "cd4fe67dc7ad2d90d235a45324c8bd297a442f9d30144b64bbb2b5ca74857152"
-HELIX_SIZE = 39616562
+HELIX_SHA256 = "c4baf23912ea8b94eaa9b3c1107225d49a314ff6962fad4f943aef0b0bfdbaad"
+HELIX_SIZE = 39795894
 
-ROOTFS_A = "/dev/mmcblk0p6"
-ROOTFS_B = "/dev/mmcblk0p7"
-BOOT_A = "/dev/mmcblk0p4"
-BOOT_B = "/dev/mmcblk0p5"
-ANDROID_BOOT_MAGIC = b"ANDROID!"
-EXT_SUPERBLOCK_MAGIC_OFFSET = 1024 + 56
-EXT_SUPERBLOCK_MAGIC = b"\x53\xef"
+RV_DATA_DEV = "/dev/mmcblk0p13"
+KERNEL_SLOT_SIZE = 16 * 1024 * 1024
 
 STAGING_DIR = "/mnt/UDISK/.install"
+INSTALL_LOCK_PATH = "/tmp/k2-install.lock"
 SWAP_INSTALL_PATH = "/usr/bin/swap"
 UDISK = "/mnt/UDISK"
 CUSTOM_ROOTFS_SENTINEL = "/etc/.k2_custom"
-CUSTOM_KERNEL_MARKER = "-k2jt"
 SLOTS_DIR = os.path.join(UDISK, ".slots")
 CUSTOM_SLOT_DIR = os.path.join(SLOTS_DIR, "custom")
 CUSTOM_HELIX_DIR = os.path.join(CUSTOM_SLOT_DIR, "helixscreen")
+IMAGES_DIR = os.path.join(UDISK, ".k2-images")
 CUSTOM_OVERLAY_DIR = os.path.join(UDISK, ".k2-custom-root-overlay")
 # Paths bootstrap refuses to overwrite without --replace, relative to UDISK.
 BOOTSTRAP_MANAGED_PATHS = (
@@ -104,11 +100,6 @@ HELIX_PRESERVE_TOP_LEVEL = {
     "userdata",
 }
 
-ENV_SIZE = 0x20000
-ENV_DEVICES = {
-    "p2": "/dev/mmcblk0p2",
-    "p3": "/dev/mmcblk0p3",
-}
 PARTITION_PAIRS = {
     "A": {"root": "/dev/mmcblk0p6", "boot_env": "bootA", "root_env": "rootfsA"},
     "B": {"root": "/dev/mmcblk0p7", "boot_env": "bootB", "root_env": "rootfsB"},
@@ -118,6 +109,7 @@ EXPECTED_CMDLINE_PARTITIONS = (
     "bootB@mmcblk0p5",
     "rootfsA@mmcblk0p6",
     "rootfsB@mmcblk0p7",
+    "rv_data@mmcblk0p13",
     "UDISK@mmcblk0p14",
 )
 
@@ -221,6 +213,10 @@ def send_failure_telemetry(**fields):
     send_telemetry("install_error", **fields)
 
 
+def ok(message):
+    print(f"  \033[32m✓\033[0m {message}", flush=True)
+
+
 @contextmanager
 def step(title, done):
     """Run a step under a "▸ title" line, then print "✓ done" if it finished."""
@@ -231,7 +227,7 @@ def step(title, done):
     _indent = "    "
     try:
         yield
-        print(f"  \033[32m✓\033[0m {done}", flush=True)
+        ok(done)
     finally:
         _current_step = previous_step
         _indent = "  "
@@ -281,25 +277,8 @@ def ignore_sighup():
 
 
 def check_stock():
-    with open("/proc/mounts") as f:
-        for line in f:
-            parts = line.split()
-            if parts[1] == "/":
-                if parts[2] != "overlay":
-                    die(
-                        f"Root filesystem is '{parts[2]}' — does not look like stock firmware"
-                    )
-                break
-
-    rootfs_custom = os.path.exists(CUSTOM_ROOTFS_SENTINEL)
-    kernel_custom = CUSTOM_KERNEL_MARKER in os.uname().release
-    if rootfs_custom != kernel_custom:
-        die("Kernel/rootfs mismatch detected; refusing to run full installer")
-    if rootfs_custom:
+    if os.path.exists(CUSTOM_ROOTFS_SENTINEL):
         die("Already running Jacobean's firmware; run the full installer from stock firmware")
-
-    if not os.path.isdir("/rom"):
-        die("/rom not found — does not look like stock firmware")
 
 
 def check_udisk():
@@ -307,35 +286,32 @@ def check_udisk():
         die(f"{UDISK} does not exist")
     if not os.path.ismount(UDISK):
         die(f"{UDISK} is not a mountpoint")
-    probe = os.path.join(UDISK, ".install-write-test")
-    try:
-        with open(probe, "w", encoding="utf-8") as f:
-            f.write("ok\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.remove(probe)
-    except OSError as exc:
-        die(f"{UDISK} is not writable: {exc}")
 
 
-def get_partitions():
+def get_active_stock_slot():
     with open("/proc/cmdline") as f:
         cmdline = f.read()
 
     if "root=/dev/mmcblk0p6" in cmdline:
-        active_slot = "A"
-        target_rootfs = ROOTFS_B
-        target_boot = BOOT_B
-        target_slot = "B"
-    elif "root=/dev/mmcblk0p7" in cmdline:
-        active_slot = "B"
-        target_rootfs = ROOTFS_A
-        target_boot = BOOT_A
-        target_slot = "A"
-    else:
-        die("Cannot determine active partition from /proc/cmdline")
+        return "A"
+    if "root=/dev/mmcblk0p7" in cmdline:
+        return "B"
+    die("Cannot determine active partition from /proc/cmdline")
 
-    return active_slot, target_slot, target_rootfs, target_boot
+
+def check_rv_data():
+    if not os.path.exists(RV_DATA_DEV):
+        die(f"Dedicated kernel partition {RV_DATA_DEV} does not exist")
+    try:
+        with open(RV_DATA_DEV, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+    except OSError as exc:
+        die(f"Could not inspect {RV_DATA_DEV}: {exc}")
+    if size < 2 * KERNEL_SLOT_SIZE:
+        die(
+            f"{RV_DATA_DEV} is {size // (1024 * 1024)} MiB; "
+            f"need at least {2 * KERNEL_SLOT_SIZE // (1024 * 1024)} MiB"
+        )
 
 
 def read_fw_env(key):
@@ -344,7 +320,7 @@ def read_fw_env(key):
         capture_output=True,
         text=True,
     )
-    if result.returncode != 0:
+    if result.returncode != 0 or "Bad CRC" in (result.stderr or ""):
         return None
     line = result.stdout.strip()
     prefix = f"{key}="
@@ -397,14 +373,14 @@ def stock_model():
     return code, STOCK_MODELS.get(code)
 
 
-def check_model():
-    """Show the printer model and the board the kernel will boot as; confirm a mismatch."""
+def check_model(release_label=None):
+    """Show the target firmware/board and confirm any model mismatch."""
     with open("/proc/cmdline", "rb") as f:
         board = kernel_board(f.read())
-    code, name = stock_model()
+    _code, name = stock_model()
     print()
-    log_status("Printer", f"{name} ({code})" if name else f"unknown model {code or '(not reported)'}")
-    log_status("Runs as", board)
+    target = f"Jacobean's {release_label} ({board})" if release_label else f"Jacobean's firmware ({board})"
+    log_status("Installing", target)
     if name == board:
         return
     print()
@@ -415,6 +391,7 @@ def check_model():
         log_warn(f"Its {board} hardware settings would be wrong for this printer.")
     if _ask("Install anyway? [y/N]: ") not in {"y", "yes"}:
         die("install cancelled")
+    print()
 
 
 def check_boot_contract(active_slot):
@@ -430,6 +407,19 @@ def check_boot_contract(active_slot):
         die(error)
 
 
+@contextmanager
+def install_lock():
+    fd = os.open(INSTALL_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("Another installer session is already running")
+        yield
+    finally:
+        os.close(fd)
+
+
 def prepare_staging_dir():
     if os.path.exists(STAGING_DIR):
         log(f"removing stale {STAGING_DIR}")
@@ -438,10 +428,11 @@ def prepare_staging_dir():
 
 
 def parse_release(release):
-    """Return (tag, {name: {url, sha256, size}}) for RELEASE_FILES in one release."""
+    """Return (tag, label, {name: {url, sha256, size}}) for RELEASE_FILES in one release."""
     tag = release.get("tag_name") if isinstance(release, dict) else None
     if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
         die("GitHub release info has no usable tag")
+    label = str(release.get("name") or "").strip() or tag
     assets = {
         asset.get("name"): asset
         for asset in release.get("assets") or []
@@ -462,7 +453,7 @@ def parse_release(release):
             "sha256": match.group(1),
             "size": size,
         }
-    return tag, files
+    return tag, label, files
 
 
 def fetch_release():
@@ -481,6 +472,7 @@ def fetch_release():
 
 
 def check_staging_space(seed_helix, release_files):
+    # rootfs.sqsh is renamed from staging into .k2-images/ on the same filesystem.
     sizes = [info["size"] for info in release_files.values()]
     if seed_helix:
         sizes.append(HELIX_SIZE)
@@ -493,7 +485,7 @@ def check_staging_space(seed_helix, release_files):
         )
 
 
-def download_sha256(url, dest, label, expected_sha256):
+def download_sha256(url, dest, label, expected_sha256, quiet=False):
     if not expected_sha256:
         die(f"{label} has no expected SHA256 configured")
 
@@ -511,7 +503,7 @@ def download_sha256(url, dest, label, expected_sha256):
                 out.write(chunk)
                 sha256.update(chunk)
                 downloaded += len(chunk)
-                if total > 0:
+                if not quiet and total > 0:
                     pct = min(100, downloaded * 100 // total)
                     done = downloaded / 1024 / 1024
                     total_mb = total / 1024 / 1024
@@ -526,20 +518,21 @@ def download_sha256(url, dest, label, expected_sha256):
                         line += f"  ETA {_fmt(eta)}"
                     print(line, end="", flush=True)
 
-            if total > 0:
-                elapsed = max(time.monotonic() - start, 1e-6)
-                rate = downloaded / elapsed if downloaded else 0
-                done = downloaded / 1024 / 1024
-                total_mb = total / 1024 / 1024
-                line = (
-                    f"\r\033[K{_indent}100%  {done:.1f}/{total_mb:.1f} MB  "
-                    f"{rate / 1024 / 1024:.1f} MB/s"
-                )
-                if show_eta:
-                    line += "  ETA 0.0s"
-                print(line, flush=True)
-            else:
-                log(f"downloaded {label}")
+            if not quiet:
+                if total > 0:
+                    elapsed = max(time.monotonic() - start, 1e-6)
+                    rate = downloaded / elapsed if downloaded else 0
+                    done = downloaded / 1024 / 1024
+                    total_mb = total / 1024 / 1024
+                    line = (
+                        f"\r\033[K{_indent}100%  {done:.1f}/{total_mb:.1f} MB  "
+                        f"{rate / 1024 / 1024:.1f} MB/s"
+                    )
+                    if show_eta:
+                        line += "  ETA 0.0s"
+                    print(line, flush=True)
+                else:
+                    log(f"downloaded {label}")
 
         actual_sha256 = sha256.hexdigest()
         if actual_sha256 != expected_sha256:
@@ -558,55 +551,78 @@ def download_sha256(url, dest, label, expected_sha256):
         die(f"failed to download {label}: {exc}")
 
 
-def download_release_file(release_files, name, dest):
+def download_release_file(release_files, name, dest, quiet=False):
     info = release_files[name]
-    download_sha256(info["url"], dest, RELEASE_FILES[name], info["sha256"])
-    if os.path.getsize(dest) != info["size"]:
-        die(f"{RELEASE_FILES[name]} is {os.path.getsize(dest)} bytes; expected {info['size']}")
+    download_sha256(info["url"], dest, RELEASE_FILES[name], info["sha256"], quiet=quiet)
 
 
-def flash(image, partition):
-    result = subprocess.run(
-        ["dd", f"if={image}", f"of={partition}", "bs=4M", "conv=fsync"],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        die(f"Flash failed:\n{result.stdout}{result.stderr}")
-
-
-def validate_rootfs_image(path):
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
     try:
-        with open(path, "rb") as f:
-            f.seek(EXT_SUPERBLOCK_MAGIC_OFFSET)
-            magic = f.read(2)
-    except OSError as exc:
-        die(f"could not inspect rootfs image: {exc}")
-    if magic != EXT_SUPERBLOCK_MAGIC:
-        die(f"{path} does not look like a raw ext filesystem image")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
-def validate_android_boot_image(path):
+def flash_kernel_slot(image_path, slot):
+    size = os.path.getsize(image_path)
+    if size > KERNEL_SLOT_SIZE:
+        die(f"kernel image is {size} bytes; exceeds {KERNEL_SLOT_SIZE}-byte limit")
+    offset = slot * KERNEL_SLOT_SIZE
+    with open(image_path, "rb") as fin, open(RV_DATA_DEV, "r+b") as fout:
+        fout.seek(offset)
+        written = 0
+        while True:
+            chunk = fin.read(1024 * 1024)
+            if not chunk:
+                break
+            fout.write(chunk)
+            written += len(chunk)
+        if written != size:
+            die(f"short write to {RV_DATA_DEV}: {written} != {size}")
+        fout.flush()
+        os.fsync(fout.fileno())
+
+
+def choose_install_slot(fresh):
+    """Install into the inactive custom slot on reinstalls so an interruption leaves the prior slot intact."""
+    if fresh:
+        return 0
+    state_path = os.path.join(IMAGES_DIR, "active_slot")
     try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError as exc:
-        die(f"could not inspect kernel image: {exc}")
-    header = data[:2048]
-    if not header.startswith(ANDROID_BOOT_MAGIC):
-        die(f"{path} does not look like an Android boot image")
-    if len(header) < 44:
-        die(f"{path} has a truncated Android boot header")
-    kernel_size = struct.unpack_from("<I", header, 8)[0]
-    page_size = struct.unpack_from("<I", header, 36)[0]
-    image_size = len(data)
-    if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
-        die(f"{path} has invalid Android boot page size {page_size}")
-    if kernel_size <= 0 or image_size < page_size + kernel_size:
-        die(f"{path} has invalid Android boot kernel size {kernel_size}")
-    kernel = data[page_size:page_size + kernel_size]
-    if b"\xd0\x0d\xfe\xed" not in kernel:
-        die(f"{path} has no appended mainline DTB in the kernel payload")
+        with open(state_path, encoding="utf-8") as f:
+            raw = f.read().strip()
+        if raw in ("0", "1"):
+            return 1 - int(raw)
+    except OSError:
+        pass
+    return 0
+
+
+def install_rootfs_image(src_path, slot):
+    slot_dir = os.path.join(IMAGES_DIR, str(slot))
+    os.makedirs(slot_dir, exist_ok=True)
+    dest = os.path.join(slot_dir, "rootfs.sqsh")
+    with open(src_path, "rb") as f:
+        os.fsync(f.fileno())
+    os.replace(src_path, dest)
+    _fsync_dir(slot_dir)
+
+
+def write_slot_metadata(state_path, value):
+    directory = os.path.dirname(state_path)
+    os.makedirs(directory, exist_ok=True)
+    state_tmp = state_path + ".tmp"
+    with open(state_tmp, "w", encoding="utf-8") as f:
+        f.write(f"{value}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(state_tmp, state_path)
+    _fsync_dir(directory)
+
+
+def write_active_slot(slot):
+    write_slot_metadata(os.path.join(IMAGES_DIR, "active_slot"), slot)
 
 
 def _strip_wifi_comment(line):
@@ -674,20 +690,18 @@ def custom_wifi_configured():
 
 def copy_stock_wifi():
     if custom_wifi_configured():
-        log("keeping the Wi-Fi settings from your earlier install")
+        ok("Keeping existing Wi-Fi settings")
         return
     stock_networks = []
     if os.path.isfile(STOCK_WIFI_CONF):
         with open(STOCK_WIFI_CONF, encoding="utf-8", errors="replace") as f:
             stock_networks = parse_wifi_networks(f.read())
     if not stock_networks:
-        log("no Wi-Fi saved in Creality firmware, nothing to copy")
-        log("you can set up Wi-Fi from the printer screen whenever you want")
+        log("no Wi-Fi saved in Creality firmware (set up from printer screen later)")
         return
     networks = [converted for converted in map(custom_wifi_network, stock_networks) if converted]
     if not networks:
-        log("the Wi-Fi saved in Creality firmware uses a type this firmware cannot use")
-        log("set up Wi-Fi from the printer screen after the restart")
+        log_warn("Creality Wi-Fi uses an unsupported type (set up from printer screen later)")
         return
 
     os.makedirs(os.path.dirname(CUSTOM_WIFI_CONF), mode=0o755, exist_ok=True)
@@ -709,8 +723,8 @@ def copy_stock_wifi():
             pass
         raise
     subprocess.run(["sync"], check=True)
-    for network in networks:
-        log(f"copied Wi-Fi network {network['ssid']}")
+    names = ", ".join(network["ssid"] for network in networks)
+    ok(f"Wi-Fi copied ({names})")
 
 
 def install_swap(script_path):
@@ -818,6 +832,9 @@ def seed_custom_helix_archive(archive_path):
     new_dir = os.path.join(CUSTOM_SLOT_DIR, ".helixscreen.new")
     old_dir = os.path.join(CUSTOM_SLOT_DIR, ".helixscreen.old")
 
+    if not os.path.exists(CUSTOM_HELIX_DIR) and os.path.exists(old_dir):
+        os.replace(old_dir, CUSTOM_HELIX_DIR)
+
     for path in (extract_dir, new_dir, old_dir):
         if os.path.exists(path):
             shutil.rmtree(path, ignore_errors=True)
@@ -827,7 +844,7 @@ def seed_custom_helix_archive(archive_path):
     _validate_helix_release(release_dir)
 
     os.makedirs(CUSTOM_SLOT_DIR, exist_ok=True)
-    shutil.copytree(release_dir, new_dir, symlinks=True)
+    os.replace(release_dir, new_dir)
     _preserve_existing_helix_state(CUSTOM_HELIX_DIR, new_dir)
 
     try:
@@ -849,7 +866,11 @@ def seed_custom_helix_archive(archive_path):
 
 
 def previous_install_found():
-    return os.path.lexists(CUSTOM_SLOT_DIR) or os.path.lexists(CUSTOM_OVERLAY_DIR)
+    return (
+        os.path.lexists(CUSTOM_SLOT_DIR)
+        or os.path.lexists(IMAGES_DIR)
+        or os.path.lexists(CUSTOM_OVERLAY_DIR)
+    )
 
 
 def previous_bootstrap_paths():
@@ -866,18 +887,6 @@ def _remove_path(path):
         os.remove(path)
 
 
-def stale_helix_units():
-    """HelixScreen unit files an earlier bootstrap copied over the image's ones."""
-    unit_dir = os.path.join(CUSTOM_OVERLAY_DIR, "upper", "etc", "systemd", "system")
-    names = (
-        "helixscreen.service",
-        "helixscreen.service.d",
-        "helixscreen-update.service",
-        "helixscreen-update.path",
-    )
-    return [path for path in (os.path.join(unit_dir, name) for name in names) if os.path.lexists(path)]
-
-
 def _wipe(paths):
     for path in paths:
         if not os.path.lexists(path):
@@ -891,183 +900,40 @@ def _wipe(paths):
 
 
 def wipe_previous_install():
-    _wipe((CUSTOM_SLOT_DIR, CUSTOM_OVERLAY_DIR))
+    _wipe((CUSTOM_SLOT_DIR, IMAGES_DIR, CUSTOM_OVERLAY_DIR))
 
 
 def reset_system_files():
-    """Drop every change made to the root file system; UDISK files stay."""
     _wipe((CUSTOM_OVERLAY_DIR,))
 
 
-# ---------------------------------------------------------------------------
-# U-Boot env helpers (minimal inline copy for writing custom env.bin)
-# ---------------------------------------------------------------------------
-
-def _env_crc(blob):
-    return binascii.crc32(blob[5:]) & 0xFFFFFFFF
-
-
-def _parse_env_blob(blob):
-    if len(blob) != ENV_SIZE:
-        raise ValueError(f"env blob is {len(blob)} bytes, expected {ENV_SIZE}")
-    stored_crc = struct.unpack("<I", blob[:4])[0]
-    computed_crc = _env_crc(blob)
-    values = {}
-    for raw in blob[5:].split(b"\0"):
-        if not raw:
-            break
-        text = raw.decode(errors="replace")
-        if "=" in text:
-            k, v = text.split("=", 1)
-            values[k] = v
-    return {
-        "valid_crc": stored_crc == computed_crc,
-        "flag": blob[4],
-        "values": values,
-    }
-
-
-def _env_entries(blob):
-    entries = []
-    for raw in blob[5:].split(b"\0"):
-        if not raw:
-            break
-        text = raw.decode(errors="replace")
-        if "=" in text:
-            key, value = text.split("=", 1)
-            entries.append((key, value))
-    return entries
-
-
-def _read_env_device(name):
-    with open(ENV_DEVICES[name], "rb") as f:
-        blob = f.read(ENV_SIZE)
-    if len(blob) != ENV_SIZE:
-        raise SystemExit(f"short read from {ENV_DEVICES[name]}: {len(blob)} bytes")
-    return blob
-
-
-def _select_current_env(infos, label):
-    valid = {n: i for n, i in infos.items() if i["valid_crc"]}
-    if not valid:
-        raise SystemExit(f"{label} has no CRC-valid env sectors")
-    if len(valid) == 1:
-        name = next(iter(valid))
-        return name, valid[name]
-    p2 = valid["p2"]
-    p3 = valid["p3"]
-    if p2["flag"] == p3["flag"]:
-        return "p2", p2
-    diff = (p2["flag"] - p3["flag"]) & 0xFF
-    return ("p2", p2) if diff < 128 else ("p3", p3)
-
-
-def _build_env_blob(source_blob, updates, label):
-    seen = set()
-    rebuilt = bytearray()
-    for key, value in _env_entries(source_blob):
-        if key in updates:
-            value = updates[key]
-        seen.add(key)
-        rebuilt.extend(f"{key}={value}".encode())
-        rebuilt.append(0)
-
-    for key, value in updates.items():
-        if key not in seen:
-            rebuilt.extend(f"{key}={value}".encode())
-            rebuilt.append(0)
-
-    rebuilt.append(0)
-    payload_size = ENV_SIZE - 5
-    if len(rebuilt) > payload_size:
-        raise SystemExit(f"{label} env does not fit in {ENV_SIZE:#x} bytes")
-
-    data = bytearray(ENV_SIZE)
-    data[4] = source_blob[4]
-    data[5:5 + len(rebuilt)] = rebuilt
-    data[:4] = struct.pack("<I", _env_crc(data))
-    return bytes(data)
-
-
-def _validate_env_for_slot(info, target_slot, label):
-    pair = PARTITION_PAIRS[target_slot]
-    if not info["valid_crc"]:
-        raise SystemExit(f"{label} env has invalid CRC")
-    if info["values"].get("boot_partition") != pair["boot_env"]:
-        raise SystemExit(f"{label} env has wrong boot_partition")
-    if info["values"].get("root_partition") != pair["root_env"]:
-        raise SystemExit(f"{label} env has wrong root_partition")
-
-
-def _normalize_env_for_slot(source_blob, target_slot, label):
-    target_slot = target_slot.upper()
-    if target_slot not in PARTITION_PAIRS:
-        die(f"unknown partition slot {target_slot}")
-    source_info = _parse_env_blob(source_blob)
-    if not source_info["valid_crc"]:
-        raise SystemExit(f"{label} source env has invalid CRC")
-    for key in ("boot_partition", "root_partition"):
-        if key not in source_info["values"]:
-            raise SystemExit(f"{label} source env is missing {key}")
-
-    pair = PARTITION_PAIRS[target_slot]
-    updated = _build_env_blob(
-        source_blob,
-        {
-            "boot_partition": pair["boot_env"],
-            "root_partition": pair["root_env"],
-        },
-        label,
+def stale_helix_units():
+    """HelixScreen unit files an earlier bootstrap copied over the image's ones."""
+    unit_dir = os.path.join(CUSTOM_OVERLAY_DIR, "upper", "etc", "systemd", "system")
+    names = (
+        "helixscreen.service",
+        "helixscreen.service.d",
+        "helixscreen-update.service",
+        "helixscreen-update.path",
     )
-    info = _parse_env_blob(updated)
-    _validate_env_for_slot(info, target_slot, label)
-    return updated, info
+    return [path for path in (os.path.join(unit_dir, name) for name in names) if os.path.lexists(path)]
 
 
-def _write_blob_file(path, blob):
-    with open(path, "wb") as f:
-        f.write(blob)
-        f.flush()
-        os.fsync(f.fileno())
-
-
-def read_live_env():
-    blobs = {}
-    infos = {}
-    for name in ENV_DEVICES:
-        blob = _read_env_device(name)
-        blobs[name] = blob
-        infos[name] = _parse_env_blob(blob)
-    current_device, current_info = _select_current_env(infos, "live env")
-    return blobs, infos, current_device, current_info
-
-
-def preflight_env(active_slot, target_slot):
-    blobs, _infos, current_device, _current_info = read_live_env()
-    custom_blob, _custom_info = _normalize_env_for_slot(
-        blobs[current_device],
-        target_slot,
-        "custom preflight",
-    )
-    return custom_blob
-
-
-def write_custom_env_blob(target_slot, custom_blob):
-    target_slot = target_slot.upper()
-    if target_slot not in PARTITION_PAIRS:
-        die(f"unknown partition slot {target_slot}")
-    pair = PARTITION_PAIRS[target_slot]
-    info = _parse_env_blob(custom_blob)
-    _validate_env_for_slot(info, target_slot, "custom snapshot")
-    log(
-        f"custom env snapshot targets {pair['boot_env']} / "
-        f"{pair['root_env']} ({pair['root']})"
-    )
-
-    custom_dir = os.path.join(SLOTS_DIR, "custom")
-    os.makedirs(custom_dir, exist_ok=True)
-    _write_blob_file(os.path.join(custom_dir, "env.bin"), custom_blob)
-    subprocess.run(["sync"], check=True)
+def cleanup_stale_install_state():
+    # Clear any copied-up bootstrap/swap so the new image's versions take over,
+    # remove obsolete HelixScreen units copied by older bootstrap versions, and
+    # drop stale pre-dedicated-slot custom/env.bin if present.
+    paths = [
+        os.path.join(CUSTOM_OVERLAY_DIR, "upper", "usr", "bin", "bootstrap"),
+        os.path.join(CUSTOM_OVERLAY_DIR, "upper", "usr", "bin", "swap"),
+        os.path.join(CUSTOM_OVERLAY_DIR, "upper", "usr", "bin", "__pycache__"),
+        os.path.join(CUSTOM_SLOT_DIR, "env.bin"),
+        *stale_helix_units(),
+    ]
+    for path in paths:
+        if os.path.lexists(path):
+            _remove_path(path)
+    os.makedirs(CUSTOM_SLOT_DIR, exist_ok=True)
 
 
 def run_swap():
@@ -1131,7 +997,7 @@ def confirm_reset_system_files():
     print()
     log("\033[1;31mThis deletes every change made to the system files of Jacobean's firmware.\033[0m")
     log("Kalico, Moonraker, your printer config and print files are kept.")
-    if _ask("Reset system files? [y/N]: ") not in {"y", "yes"}:
+    if _ask("Reset system files? [Y/n]: ") not in {"", "y", "yes"}:
         die("install cancelled")
 
 
@@ -1142,12 +1008,10 @@ def confirm_fresh_install():
         die("install cancelled")
 
 
-def confirm_install(active_slot, target_slot):
+def confirm_install():
     """Confirm the install and return the MODE_* to install with."""
-    print()
     firmware_version = read_fw_env("version") or "unknown"
-    log_status("Creality", f"{firmware_version} on slot {active_slot}, stays installed")
-    log_status("Jacobean's", f"installs to slot {target_slot}")
+    log_status("Creality", f"{firmware_version} (kept untouched; run `swap` anytime to switch back)")
 
     found = previous_install_found()
     fresh_flag = "--fresh" in sys.argv[1:]
@@ -1155,7 +1019,7 @@ def confirm_install(active_slot, target_slot):
         if fresh_flag:
             print()
             log("No earlier install found; --fresh has nothing to erase.")
-        if _ask("Install Jacobean's firmware? [y/N]: ") not in {"y", "yes"}:
+        if _ask("Install Jacobean's firmware? [Y/n]: ") not in {"", "y", "yes"}:
             die("install cancelled")
         return MODE_INSTALL
 
@@ -1171,98 +1035,104 @@ def confirm_install(active_slot, target_slot):
     return mode
 
 
+def local_ip():
+    """The address the printer uses on its network, or None when offline."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 9))  # picks a route; UDP sends nothing
+            return sock.getsockname()[0]
+        except OSError:
+            return None
+
+
 def shutdown_device():
     subprocess.run(["sync"], check=True)
     subprocess.run(["poweroff"], check=True)
 
 
 def main():
-    header("Jacobean's K2 Plus Firmware Installer")
+    global _current_step
+    header("Jacobean's K2 Firmware Installer")
 
     ignore_sighup()
     check_root()
     check_stock()
     check_udisk()
-    active_slot, target_slot, target_rootfs, target_boot = get_partitions()
+    active_slot = get_active_stock_slot()
     check_boot_contract(active_slot)
-    check_model()
-    _telemetry_context.update({"active_slot": active_slot, "target_slot": target_slot})
-    custom_blob = preflight_env(active_slot, target_slot)
-    release_tag, release_files = fetch_release()
+    check_rv_data()
+    _telemetry_context.update({"active_slot": active_slot, "target_slot": "rv_data"})
+    release_tag, release_label, release_files = fetch_release()
     _telemetry_context["release"] = release_tag
+    check_model(release_label)
 
-    mode = confirm_install(active_slot, target_slot)
+    mode = confirm_install()
     fresh = mode == MODE_FRESH
-    # Read before the swap moves the custom slot back to the top of UDISK.
     kept_setup = [] if fresh else previous_bootstrap_paths()
     installed_helix = None if fresh else installed_helix_version()
     seed_helix = not helix_is_current(installed_helix)
     send_telemetry("install_started")
 
-    prepare_staging_dir()
-    check_staging_space(seed_helix, release_files)
-    rootfs_path = os.path.join(STAGING_DIR, "rootfs.ext2")
-    kernel_path = os.path.join(STAGING_DIR, "kernel.img")
-    swap_path = os.path.join(STAGING_DIR, "swap")
-    helix_path = os.path.join(STAGING_DIR, HELIX_ARCHIVE)
+    with install_lock():
+        check_boot_contract(active_slot)
+        prepare_staging_dir()
+        check_staging_space(seed_helix, release_files)
+        rootfs_path = os.path.join(STAGING_DIR, "rootfs.sqsh")
+        kernel_path = os.path.join(STAGING_DIR, "kernel.img")
+        swap_path = os.path.join(STAGING_DIR, "swap")
+        helix_path = os.path.join(STAGING_DIR, HELIX_ARCHIVE)
 
-    try:
-        with step("Downloading root file system", "Root file system downloaded"):
-            download_release_file(release_files, "rootfs.ext2", rootfs_path)
-        with step("Downloading kernel.img", "Kernel downloaded"):
-            download_release_file(release_files, "kernel.img", kernel_path)
-        with step("Downloading swap utility", "Swap utility downloaded"):
-            download_release_file(release_files, "swap", swap_path)
-        if seed_helix:
-            with step("Downloading HelixScreen", "HelixScreen downloaded"):
-                download_sha256(HELIX_URL, helix_path, "HelixScreen", HELIX_SHA256)
-        else:
-            print(f"\n  \033[32m✓\033[0m HelixScreen {installed_helix} already installed, skipping", flush=True)
+        try:
+            with step("Downloading root file system", "Root file system downloaded"):
+                download_release_file(release_files, "rootfs.sqsh", rootfs_path)
+            with step("Downloading kernel", "Kernel downloaded"):
+                download_release_file(release_files, "kernel.img", kernel_path)
+            _current_step = "Downloading swap utility"
+            download_release_file(release_files, "swap", swap_path, quiet=True)
+            if seed_helix:
+                with step("Downloading HelixScreen", "HelixScreen downloaded"):
+                    download_sha256(HELIX_URL, helix_path, "HelixScreen", HELIX_SHA256)
+            else:
+                print()
+                ok(f"HelixScreen {installed_helix} already installed, skipping")
 
-        with step("Validating images", "Images validated"):
-            validate_rootfs_image(rootfs_path)
-            validate_android_boot_image(kernel_path)
+            if fresh:
+                with step("Erasing earlier install", "Earlier install erased"):
+                    wipe_previous_install()
 
-        if fresh:
-            with step("Erasing earlier install", "Earlier install erased"):
-                wipe_previous_install()
+            target_slot = choose_install_slot(fresh)
 
-        if seed_helix:
-            with step("Installing HelixScreen", f"HelixScreen {HELIX_VERSION} installed"):
-                seed_custom_helix_archive(helix_path)
+            if seed_helix:
+                with step("Installing HelixScreen", f"HelixScreen {HELIX_VERSION} installed"):
+                    seed_custom_helix_archive(helix_path)
 
-        stale_units = stale_helix_units()
-        if stale_units:
-            with step("Removing old HelixScreen units", "Old HelixScreen units removed"):
-                for path in stale_units:
-                    _remove_path(path)
-
-        with step("Flashing root file system", "Root file system flashed"):
-            flash(rootfs_path, target_rootfs)
-        with step("Flashing kernel", "Kernel flashed"):
-            flash(kernel_path, target_boot)
-
-        # After both flashes, so a failed flash does not also lose the system changes.
-        if mode == MODE_RESET:
-            with step("Resetting system files", "System files reset"):
+            print()
+            _current_step = "Installing firmware"
+            install_rootfs_image(rootfs_path, slot=target_slot)
+            flash_kernel_slot(kernel_path, slot=target_slot)
+            write_slot_metadata(os.path.join(IMAGES_DIR, str(target_slot), "release"), release_label)
+            # After both images verify, so a failed install never wipes system changes.
+            if mode == MODE_RESET:
+                _current_step = "Resetting system files"
                 reset_system_files()
-
-        with step("Installing swap utility", "Swap utility installed"):
+            cleanup_stale_install_state()
+            write_active_slot(target_slot)
             install_swap(swap_path)
+            ok("Firmware installed")
+            if mode == MODE_RESET:
+                ok("System files reset")
 
-        with step("Copying Wi-Fi settings", "Wi-Fi settings checked"):
+            _current_step = "Copying Wi-Fi settings"
             try:
                 copy_stock_wifi()
             except Exception as exc:
                 log_warn(f"could not copy Wi-Fi settings ({exc}); set up Wi-Fi from the printer screen")
 
-        with step("Preparing custom env snapshot", "Custom env snapshot prepared"):
-            write_custom_env_blob(target_slot, custom_blob)
-
-        with step("Swapping to Jacobean's firmware", "Swapped to Jacobean's firmware"):
+            _current_step = "Swapping to Jacobean's firmware"
             run_swap()
-    finally:
-        shutil.rmtree(STAGING_DIR, ignore_errors=True)
+            ok("Switched boot to Jacobean's firmware")
+        finally:
+            shutil.rmtree(STAGING_DIR, ignore_errors=True)
 
     success("Install complete")
     send_telemetry("install_success", step="complete")
@@ -1271,7 +1141,9 @@ def main():
         log("If it worked before this reinstall, there is nothing else to run.")
         log("If 'bootstrap' never finished on it, run 'bootstrap --replace'.")
     else:
-        log("Hard power cycle your printer and run 'bootstrap'")
+        address = f"http://{local_ip() or 'PRINTER_IP'}"
+        log(f"Hard power cycle your printer, then open {address} in a browser to finish setup.")
+        log("If it doesn't open, check the printer's IP address on its screen or your router.")
     shutdown_device()
 
 

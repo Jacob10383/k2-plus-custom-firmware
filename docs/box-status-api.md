@@ -22,12 +22,13 @@ Both cover the whole object, print mapping included.
 | 4 | `BOX_PRINT_MAP` with an empty `MAP=` clears a stored map. |
 | 5 | Adds `runout.leftover_mm`. |
 | 6 | Adds `operation`, and the `FILAMENT_SNAPPED` and `PATH_CONFLICT` faults. `data_ready` no longer drops while the feeding box misses a reply. |
+| 7 | Adds `BOX_PURGE` and the `purge` operation. |
 
 ## Clients
 
 | Client | Ships from | Checks | Reads | Notes |
 |---|---|---|---|---|
-| Fluidd fork | `Jacob10383/fluidd` releases | `api_version == 1`; print mapping when `api_revision >= 2` or `print_mapping_version == 1` | `slots[]`, `boxes[]` (with `fault`), `loaded_slot`, `load_path`, `runout`, `operation`, `recovery`, `print_*`, `materials`, `data_ready`, `driver_ready`, settings flags | v1.37.8-k2.2 and later read `operation` and `runout.leftover_mm`, without an `api_revision` check; an absent field reads as none. v1.37.7 and later use revision 2. v1.37.6 and earlier read the legacy status fields and gate the print dialog on `print_mapping_version`. v1.37.1 required the removed `fluidd_widget_version` and hides the card; earlier releases do not read `box`. |
+| Fluidd fork | `Jacob10383/fluidd` releases | `api_version == 1`; print mapping when `api_revision >= 2` or `print_mapping_version == 1`; Purge button when `api_revision >= 7` | `slots[]`, `boxes[]` (with `fault`), `loaded_slot`, `load_path`, `runout`, `operation`, `recovery`, `print_*`, `materials`, `data_ready`, `driver_ready`, settings flags | v1.37.8-k2.2 and later read `operation` and `runout.leftover_mm`, without an `api_revision` check; an absent field reads as none. v1.37.7 and later use revision 2. v1.37.6 and earlier read the legacy status fields and gate the print dialog on `print_mapping_version`. v1.37.1 required the removed `fluidd_widget_version` and hides the card; earlier releases do not read `box`. |
 | HelixScreen | upstream releases | `api_version == 1` (v0.99.108, 2026-08-09, and later) | `slots[]`, `loaded_slot`, `load_path`, `runout`, `materials`, `filament_detected`, `runout_swap_enabled`, `driver_ready`; `boxes[]` (`address`, `online`, readings) when `api_revision >= 2`, else top-level `temp_c`/`humidity_pct` | `boxes[]` from v1.1.0-beta.10 (2026-10-18); v1.0.x attributes the top-level reading to `load_path.box_addr`, else the lowest box. v0.99.107 and earlier required `fluidd_widget_version` and lose load/unload controls. |
 | OrcaSlicer fork | `Jacob10383/OrcaSlicer` | `api_version == 1` (filament sync); print mapping when `api_version == 1` and `api_revision >= 2`, or `print_mapping_version == 1` | `slots[]`, `data_ready`, `driver_ready`, `print_info` | Sends `BOX_PRINT_INFO` and `BOX_PRINT_START MAP=`. Earlier builds check only `print_mapping_version`. |
 | `cfs_bridge.py` | Firmware root filesystem (`/usr/bin`) | none | `slots[]` | Updated with the OS image, not with the Klipper extras. |
@@ -138,15 +139,19 @@ good status).
 ## Operation
 
 Revision 6. `operation` is set while `T<n>`, `BOX_SELECT_SLOT`, `BOX_UNLOAD`,
-a runout swap or the Box's `RESUME` preparation runs, and after one of them
+`BOX_PURGE` (revision 7), a runout swap or the Box's `RESUME` preparation runs, and after one of them
 stopped a print; otherwise it is `null`. `BOX_LOAD`, `BOX_CUT` and the other
 commands run without one.
 
+`BOX_PURGE [LENGTH=<mm>]` purges the loaded filament at the wastebin: 100 mm
+unless given, at most 500. It is refused while a print is running (allowed
+while paused) or when nothing is loaded.
+
 | Field | Meaning |
 |---|---|
-| `kind` | `load` (nothing was loaded, or the target already was), `change`, `unload`, `runout` or `resume` |
+| `kind` | `load` (nothing was loaded, or the target already was), `change`, `unload`, `purge` (revision 7), `runout` or `resume` |
 | `state` | `running`; `waiting` when the print paused for the user; `failed` when it stopped on an error and the print is paused |
-| `source`, `target` | Slots it changes from and to; `source` is `null` for a `load` or `resume`, `target` for an `unload` |
+| `source`, `target` | Slots it changes from and to; `source` is `null` for a `load`, `purge` or `resume`, `target` for an `unload` |
 | `source_tool`, `target_tool` | File tools of a mapped print, else `null` |
 | `elapsed` | Whole seconds since it started; while `waiting` or `failed`, since it stopped |
 | `message` | While `waiting` or `failed`: what it needs, the same text RESUME gives. Else `null` |

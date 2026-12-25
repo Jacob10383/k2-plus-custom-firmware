@@ -55,7 +55,7 @@ class MotorCutCalibrationHelper:
 
     def run_gcode(self, gcmd):
         try:
-            result = self.run()
+            result = self.run(gcmd.is_cancelled)
         except Exception as exc:
             raise gcmd.error(f"CALIBRATE_CUT_POS failed: {exc}")
         saved_cut_pos_x = result["saved_cut_pos_x"]
@@ -63,7 +63,7 @@ class MotorCutCalibrationHelper:
             "Cut calibration saved cut_pos_x=%.4f" % (saved_cut_pos_x,))
         return result
 
-    def run(self):
+    def run(self, is_cancelled=lambda: False):
         box = self.printer.lookup_object("box")
         cfg = box.get_cut_calibration_config()
         self._require_no_filament(box)
@@ -101,6 +101,8 @@ class MotorCutCalibrationHelper:
 
                 current_x = float(cfg["pre_cut_cal_pos_x"])
                 while current_x >= (probe_min_x - CUT_CAL_EPSILON):
+                    if is_cancelled():
+                        raise RuntimeError("stopped")
                     self._respond(
                         "Cut calibration: probing X=%.4f" % (current_x,))
                     move(CUT_CAL_STEP_FEED_F, x=current_x)
@@ -654,6 +656,107 @@ class MotorParamRegistry:
         return applied
 
 # ──────────────────────────────────────────────────────────────────────────
+# motor_telemetry
+# ──────────────────────────────────────────────────────────────────────────
+
+"""Read-only dashboard samples, shared across connected clients."""
+
+
+
+
+GET_MCU_TEMP_INDEX = 17
+
+
+class MotorTelemetry:
+    def __init__(self, control):
+        self.control = control
+        self.reactor = control.reactor
+        self._reading = False
+        self._sample_time = -1.0
+        self._last = {}
+        self._temps = {}
+        self._temp_turn = 0
+        control.printer.lookup_object("webhooks").register_endpoint(
+            "motor_control/telemetry", self._handle_request)
+
+    def _available(self):
+        c = self.control
+        return (c.is_ready and c.motor_params_init
+                and not c._fault_cleanup_pending
+                and not c.is_check_cut_pos_start)
+
+    def _handle_request(self, request):
+        try:
+            axes = self.sample()
+        except Exception as exc:
+            raise request.error("Motor telemetry unavailable") from exc
+        request.send({"axes": axes})
+
+    def sample(self):
+        now = self.reactor.monotonic()
+        if not self._available():
+            return {}
+        if self._reading or now - self._sample_time < 0.20:
+            return self._last if now - self._sample_time < 0.5 else {}
+        if now - self._sample_time > 1.0:
+            # Nobody polled for a while; old temperatures aren't current
+            self._temps = {}
+        self._reading = True
+        try:
+            self._last = self._read_axes(now + 0.20)
+            self._sample_time = now
+            return self._last
+        finally:
+            self._reading = False
+
+    def _get(self, axis, index):
+        target = self.control.axes.target(axis)
+        value = target.client.get_value(
+            target.addr, index, timeout=0.05, attempts=1, best_effort=True)
+        return value if math.isfinite(value) else None
+
+    def _read_temperature(self):
+        # One motor per sweep, in turn; the board answers while its drive
+        # is disabled too.
+        axes = self.control.managed_axes
+        axis = axes[self._temp_turn % len(axes)]
+        self._temp_turn += 1
+        try:
+            temp = self._get(axis, GET_MCU_TEMP_INDEX)
+        except Exception:
+            temp = None
+        self._temps[axis] = round(temp, 1) if temp is not None else None
+
+    def _read_axes(self, deadline):
+        c = self.control
+        self._read_temperature()
+        enables = c.printer.lookup_object("stepper_enable")
+        result = {}
+        for axis in c.managed_axes:
+            result[axis] = row = {
+                "current": None, "rpm": None,
+                "temperature": self._temps.get(axis),
+            }
+            name = "extruder" if axis == "e" else "stepper_" + axis
+            # Disabled drives retain their last readings. K2 Plus shares an enable pin.
+            enable = enables.lookup_enable(name).enable
+            for key, index in (("current", 8), ("rpm", 6)):
+                if (not enable.enable_count or not self._available()
+                        or self.reactor.monotonic() >= deadline):
+                    break
+                try:
+                    value = self._get(axis, index)
+                except Exception:
+                    break
+                if value is not None:
+                    row[key] = (round(value, 2) if key == "current"
+                                else round(value * 30 / math.pi))
+            row["enabled"] = bool(enable.enable_count)
+            if not row["enabled"]:
+                row["current"] = row["rpm"] = None
+        return result if self._available() else {}
+
+# ──────────────────────────────────────────────────────────────────────────
 # motor_firmware_client
 # ──────────────────────────────────────────────────────────────────────────
 
@@ -782,6 +885,7 @@ class MotorFirmwareClient:
             timeout: float = MOTOR_COMMAND_TIMEOUT,
             attempts: int = DEFAULT_ATTEMPTS,
             response_timeout: float | None = None,
+            best_effort: bool = False,
             label: str = "command",
             frame_validator=None) -> tuple[dict, dict | None]:
         packet = self._packet(addr, func, payload)
@@ -789,13 +893,9 @@ class MotorFirmwareClient:
         for attempt in range(attempts):
             # The firmware client owns retry policy; transports get one wire
             # transaction per client attempt so serial and nozzle stay aligned.
-            if response_timeout is None:
-                response = self.transport.send(
-                    packet, timeout=timeout, attempts=1)
-            else:
-                response = self.transport.send(
-                    packet, timeout=timeout, attempts=1,
-                    response_timeout=response_timeout)
+            response = self.transport.send(
+                packet, timeout=timeout, attempts=1,
+                response_timeout=response_timeout, best_effort=best_effort)
             result = {
                 "addr": int(addr) & 0xFF,
                 "packet_hex": packet.hex(),
@@ -857,6 +957,7 @@ class MotorFirmwareClient:
             timeout: float = MOTOR_COMMAND_TIMEOUT,
             attempts: int = DEFAULT_ATTEMPTS,
             response_timeout: float | None = None,
+            best_effort: bool = False,
             label: str = "command",
             frame_validator=None) -> tuple[dict, dict | None]:
         return self._transact_command(
@@ -864,6 +965,7 @@ class MotorFirmwareClient:
             timeout=timeout,
             attempts=attempts,
             response_timeout=response_timeout,
+            best_effort=best_effort,
             label=label,
             frame_validator=frame_validator)
 
@@ -1216,10 +1318,13 @@ class MotorFirmwareClient:
     def get_value(
             self, addr: int, index: int, *,
             timeout: float = MOTOR_COMMAND_TIMEOUT,
-            attempts: int = DEFAULT_ATTEMPTS) -> float:
+            attempts: int = DEFAULT_ATTEMPTS,
+            best_effort: bool = False) -> float:
+        """best_effort: a lost reply is fine; don't hold the transport for it."""
         result, frame = self._acked_command(
             addr, FUNC_GET, bytes([int(index) & 0xFF]),
-            timeout=timeout, attempts=attempts, label="get")
+            timeout=timeout, attempts=attempts, best_effort=best_effort,
+            label="get")
         frame, _public = self._validated_frame_result(result, frame, "get")
         if len(frame["payload"]) != 4:
             raise RuntimeError(
@@ -1816,13 +1921,15 @@ class NozzleTransparentTransportAdapter:
     RESPONSE_FORMAT = "transparent_response oid=%c read=%*s"
     HOST_RESPONSE_GRACE = 0.250
     HOST_RESPONSE_MIN = 0.500
+    # A best-effort read gives up this soon after the MCU's own timeout
+    BEST_EFFORT_GRACE = 0.050
 
     def __init__(self, nozzle_mcu):
         self.nozzle_mcu = nozzle_mcu
         self.oid = int(self.nozzle_mcu.create_oid())
         self._cmd_queue = None
         self._send_cmd = None
-        self._send_busy = False
+        self._mutex = nozzle_mcu.get_printer().get_reactor().mutex()
         self.nozzle_mcu.register_config_callback(self._build_config)
 
     @classmethod
@@ -1914,22 +2021,22 @@ class NozzleTransparentTransportAdapter:
 
     def send(self, packet: bytes,
              timeout: float = MOTOR_COMMAND_TIMEOUT, attempts: int = 1,
-             response_timeout: float | None = None) -> bytes | None:
+             response_timeout: float | None = None,
+             best_effort: bool = False) -> bytes | None:
         if not isinstance(packet, (bytes, bytearray)):
             raise TypeError("transparent packet must be bytes-like")
         attempts = self._coerce_attempts(attempts)
-        host_timeout = self._host_response_timeout(timeout, response_timeout)
-        if self._send_busy:
-            raise RuntimeError("transparent transport send already in progress")
-        self._send_busy = True
-        try:
+        if best_effort:
+            host_timeout = float(timeout) + self.BEST_EFFORT_GRACE
+        else:
+            host_timeout = self._host_response_timeout(
+                timeout, response_timeout)
+        with self._mutex:
             for _attempt in range(attempts):
                 response = self._send_once(packet, timeout, host_timeout)
                 if response is not None:
                     return response
             return None
-        finally:
-            self._send_busy = False
 
     def send_no_reply(self, packet: bytes, settle: float) -> bytes | None:
         """The nozzle MCU always reports back, so this is a short send."""
@@ -1958,7 +2065,9 @@ class Serial485TransportAdapter:
             self, packet: bytes,
             timeout: float = MOTOR_COMMAND_TIMEOUT,
             attempts: int = 1,
-            response_timeout: float | None = None) -> bytes | None:
+            response_timeout: float | None = None,
+            best_effort: bool = False) -> bytes | None:
+        # The bus already waits only `timeout`, so best_effort changes nothing.
         wait_timeout = timeout if response_timeout is None else response_timeout
         return self.serial485.cmd_send_data_with_response(
             packet, wait_timeout, attempts=attempts)
@@ -1979,7 +2088,6 @@ class Serial485TransportAdapter:
 
 KINEMATIC_AXES = ("x", "y", "z", "z1")
 EXTRUDER_AXIS = "e"
-ALL_AXES = KINEMATIC_AXES + (EXTRUDER_AXIS,)
 EXTRUDER_AXES = (EXTRUDER_AXIS,)
 AXIS_NUM_MAP = {
     1: "x",
@@ -2388,7 +2496,6 @@ class MotorControlConfigModel:
     cut_pos_offset: float
     pins: dict[str, MotorPinConfig]
     motor_axes: tuple[str, ...] = KINEMATIC_AXES
-    mcu_temperature_sensors: tuple[str, ...] = KINEMATIC_AXES + EXTRUDER_AXES
     suppressed_calibration_axes: tuple[str, ...] = ()
 
     @classmethod
@@ -2417,9 +2524,9 @@ class MotorControlConfigModel:
                 pin_desc = stepper.get(kind + "_pin")
                 pins[f"motor_{axis}_{kind}"] = MotorPinConfig(
                     raw=pin_desc, pin_desc=pin_desc)
-        sensor_axes = cls._parse_axis_list(
-            config, "mcu_temperature_sensors", ", ".join(managed_axes),
-            managed_axes)
+        # Removed option: the motor temperatures moved to the telemetry
+        # endpoint. Old configs still load.
+        config.get("mcu_temperature_sensors", None)
         suppressed_calibration_axes = cls._parse_axis_list(
             config, "suppressed_calibration_axes", "", managed_axes)
         return cls(
@@ -2427,7 +2534,6 @@ class MotorControlConfigModel:
             cut_pos_offset=config.getfloat("cut_pos_offset", 0.4),
             pins=pins,
             motor_axes=motor_axes,
-            mcu_temperature_sensors=sensor_axes,
             suppressed_calibration_axes=suppressed_calibration_axes,
         )
 
@@ -2521,84 +2627,6 @@ class MotorStallMonitor:
 
     def read_all(self):
         return dict(self.states)
-
-# ──────────────────────────────────────────────────────────────────────────
-# motor_temp_sensors
-# ──────────────────────────────────────────────────────────────────────────
-
-"""Expose MOT2 MCU temperatures as Fluidd-visible sensors."""
-
-
-
-
-GET_MCU_TEMP_INDEX = 17
-POLL_INTERVAL = 6.0
-POLL_TIMEOUT = 0.25
-
-
-class Mot2AxisTempSensor:
-    def __init__(self):
-        self.temperature = 0.0
-        self.measured_min = 99999999.0
-        self.measured_max = 0.0
-        self.note(0.0)
-
-    def note(self, temp: float):
-        self.temperature = float(temp)
-        if temp:
-            self.measured_min = min(self.measured_min, self.temperature)
-            self.measured_max = max(self.measured_max, self.temperature)
-        self._status = {
-            "temperature": round(self.temperature, 2),
-            "measured_min_temp": round(self.measured_min, 2),
-            "measured_max_temp": round(self.measured_max, 2),
-        }
-
-    def get_status(self, _eventtime):
-        return self._status
-
-
-class Mot2TempSensorHub:
-    def __init__(self, replacement, axes=ALL_AXES):
-        self.replacement = replacement
-        self.reactor = replacement.reactor
-        self.axes = tuple(axes)
-        self.sensors = {}
-        for axis in self.axes:
-            sensor = Mot2AxisTempSensor()
-            name = "temperature_sensor motor_%s_MCU" % (axis.upper(),)
-            replacement.printer.add_object(name, sensor)
-            self.sensors[axis] = sensor
-        self._timer = (
-            self.reactor.register_timer(self._poll) if self.axes else None)
-        self._started = False
-        self._axis_index = 0
-
-    def start(self):
-        if not self.axes:
-            return
-        self._started = True
-        self.reactor.update_timer(self._timer, self.reactor.monotonic())
-
-    def stop(self):
-        self._started = False
-        if self._timer is not None:
-            self.reactor.update_timer(self._timer, self.reactor.NEVER)
-
-    def _poll(self, _eventtime):
-        if not self._started:
-            return self.reactor.NEVER
-        if self.replacement.is_ready and self.replacement.motor_params_init:
-            axis = self.axes[self._axis_index]
-            self._axis_index = (self._axis_index + 1) % len(self.axes)
-            try:
-                target = self.replacement.axes.target(axis)
-                self.sensors[axis].note(target.client.get_value(
-                    target.addr, GET_MCU_TEMP_INDEX,
-                    timeout=POLL_TIMEOUT, attempts=1))
-            except Exception:
-                pass
-        return self.reactor.monotonic() + POLL_INTERVAL
 
 # ──────────────────────────────────────────────────────────────────────────
 # motor_pin_manager
@@ -2848,8 +2876,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_auto_retry_count = 0
         self._startup_allow_auto_retry = True
         self._startup_timer = self.reactor.register_timer(self._startup_handler)
-        self.temp_sensors = Mot2TempSensorHub(
-            self, self.config_model.mcu_temperature_sensors)
+        self.telemetry = MotorTelemetry(self)
 
         for axis, pin_cfg in self.stall_monitor.pin_map.items():
             if pin_cfg is not None:
@@ -3773,7 +3800,6 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self.reactor.update_timer(
                 self._protection_poll_timer,
                 self.reactor.monotonic() + PROTECTION_POLL_INTERVAL)
-            self.temp_sensors.start()
             _klog("startup complete")
             self.gcode.respond_info(
                 "Motor control startup succeeded on attempt %d."
@@ -3864,7 +3890,6 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_complete = False
         self.is_ready = False
         self.motor_params_init = False
-        self.temp_sensors.stop()
         self._startup_error = ""
         self._startup_step_index = 0
         self._fault_cleanup_pending = False
@@ -3896,7 +3921,6 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def _handle_shutdown(self):
         self.is_ready = False
         self.motor_params_init = False
-        self.temp_sensors.stop()
         for timer in (
                 self._startup_timer,
                 self._fault_cleanup_timer,
@@ -4648,6 +4672,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             **self._transport_ready_status(),
             "is_homing": self.is_homing,
             "motor_ready": self.is_ready and self.motor_params_init,
+            "telemetry_axes": self.managed_axes,
         }
 
     def note_stall_pin_event(self, axis: str, active: int, eventtime: float):

@@ -1,24 +1,25 @@
 {
   "bootstrap": {
-    "sha256": "339ad7712c005bce7be77631e13e6906e7c6b985c45446179e29bc44857c8ea3",
-    "size": 55066
+    "sha256": "75fa3d29025cc841cc50352757ac0f8968e992b679722b6fc260ad3bf1d4d014",
+    "size": 73000
   },
   "extras": {
-    "manifest_sha256": "75c5854b5ef4f8a313908a1290dbc7e23455de46b43e21b5faa43c5a76b144c8",
-    "manifest_size": 3648
+    "manifest_sha256": "b8b36158d436843eeb9c126374d65900be24b354df1ac3f5224a751e3694101f",
+    "manifest_size": 3922
   },
   "format": "k2-release-index-v1",
   "kernel": {
-    "sha256": "3c388c60bb06f70c4a5b955658abf2fb2862cd4ba7a8d28d1eee860b9474816f",
+    "sha256": "aa84bae30a21035a18f39fb1f86ffafba3f49212433f89f654e00349dc70bdca",
     "size": 16777216
   },
+  "release_date": "2026.12.25",
   "rootfs": {
-    "sha256": "10edb173d8a0689f97b2e84b192d6d3f45c17049a411c02447cd420a8b0de594",
-    "size": 314572800
+    "sha256": "15fffb33fda476ec3388602dda2db99f35f6ecb80d006b39bff2e414c584dc85",
+    "size": 105934848
   },
   "swap": {
-    "sha256": "10d138c359c92961c845c8a504cdc74d0c4347ae4be72f786e3c04d44bc5851c",
-    "size": 40039
+    "sha256": "edc7697a7ab553c281ef05690106cb7d9efcc5f77d5b812feb17e322fe80c988",
+    "size": 25028
   },
   "version": "6.18"
 }

@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import fcntl
 import glob
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -41,8 +44,14 @@ ROOT = UDISK
 PRINTER_DATA = UDISK / "printer_data"
 CONFIG_DIR = PRINTER_DATA / "config"
 
+# Exists from the start of a first-time setup until it finishes, holds the
+# current step's title, and is locked while bootstrap runs. nginx shows the setup
+# page while it exists.
+SETUP_PENDING = UDISK / ".k2-setup-pending"
+
 KALICO_REPO = "https://github.com/Jacob10383/kalico"
 KALICO_BRANCH = "main"
+KALICO_PENDING = ROOT / "klippy-env" / ".k2-requirements-pending"
 MOONRAKER_REPO = "https://github.com/arksine/moonraker"
 CARTOGRAPHER_PACKAGE = "cartographer3d-plugin"
 
@@ -63,7 +72,14 @@ NOZZLE_CAMERA_ENV = Path("/etc/ustreamer/crealitynozzle.env")
 TIMELAPSE_URL = "https://raw.githubusercontent.com/mainsail-crew/moonraker-timelapse/main/component/timelapse.py"
 FIRMWARE_RELEASE_REPO = "Jacob10383/k2-plus-custom-firmware"
 BOOTSTRAP_INSTALL_PATH = Path("/usr/bin/bootstrap")
+SWAP_INSTALL_PATH = Path("/usr/bin/swap")
 TIMEZONE_URL = "https://ipapi.co/timezone"
+
+P14_CUSTOM_MOUNT = Path("/mnt/.k2-p14/p14")
+PROC_CMDLINE = Path("/proc/cmdline")
+RV_DATA_DEV = Path("/dev/mmcblk0p13")
+KERNEL_SLOT_SIZE = 16 * 1024 * 1024
+FIRMWARE_SPACE_MARGIN = 64 * 1024 * 1024
 # ipapi.co answers 429 to generic clients (Python-urllib, curl) at any rate.
 USER_AGENT = "k2-bootstrap"
 NETWORK_ATTEMPTS = 3
@@ -71,8 +87,6 @@ NETWORK_DELAY_SECONDS = 3
 # Older snapshots are zipped; Moonraker is slow with many files under config/.
 CONFIG_BACKUPS_KEPT_UNZIPPED = 2
 
-SERVICES_TO_STOP = ["moonraker", "klipper"]
-SERVICES_TO_START = ["klipper", "moonraker"]
 MANAGED_PATHS = [
     ROOT / "klipper",
     ROOT / "moonraker",
@@ -121,9 +135,54 @@ def retry_network(label: str, action, attempts: int = NETWORK_ATTEMPTS, delay: i
     raise last_exc
 
 
+_setup_marker = None
+
+
+def setup_running() -> bool:
+    try:
+        with SETUP_PENDING.open() as marker:
+            fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def begin_setup() -> None:
+    global _setup_marker
+    marker = SETUP_PENDING.open("a")
+    # The setup page's setup_running() check can hold the lock for a moment.
+    for _ in range(10):
+        try:
+            fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(0.1)
+    else:
+        raise SystemExit("Setup is already running.")
+    _setup_marker = marker
+
+
+def finish_setup() -> None:
+    global _setup_marker
+    if _setup_marker is not None:
+        SETUP_PENDING.unlink(missing_ok=True)
+        _setup_marker.close()
+        _setup_marker = None
+    elif (SETUP_PENDING.exists() and all(path.exists() for path in MANAGED_PATHS)
+            and (CONFIG_DIR / ".k2-config-rev").is_file() and wait_for_moonraker()):
+        # A failed setup was finished with --replace <target>.
+        SETUP_PENDING.unlink()
+
+
 @contextmanager
 def step(title: str):
     section(title)
+    if _setup_marker is not None:
+        _setup_marker.truncate(0)
+        _setup_marker.write(title)
+        _setup_marker.flush()
     yield
 
 
@@ -228,10 +287,14 @@ def preflight_bootstrap(*, replace: list[str] | None) -> None:
     require_tool("python3")
     if set(replace or []) != {"helixscreen"}:
         require_tool("git")
+    if setup_running():
+        raise SystemExit("Setup is already running.")
 
     # If --replace is not passed at all, warn if any managed path exists
     if replace is None:
         existing = [str(path) for path in MANAGED_PATHS if path.exists()]
+        if existing and SETUP_PENDING.exists():
+            raise SystemExit("Setup didn't finish last time. Run bootstrap --replace to start it over.")
         if existing:
             paths = "\n".join(f"  {path}" for path in existing)
             raise SystemExit(
@@ -239,6 +302,26 @@ def preflight_bootstrap(*, replace: list[str] | None) -> None:
                 f"{paths}\n"
                 "rerun with --replace to delete and recreate them"
             )
+
+
+def kalico_branch(requested=None):
+    repo = ROOT / "klipper"
+    # A failed replacement can leave no HEAD for the next Repair.
+    if not requested and KALICO_PENDING.is_file() and not (repo / ".git/HEAD").is_file():
+        requested = KALICO_PENDING.read_text().strip()
+    if requested:
+        if subprocess.run(["git", "check-ref-format", "--branch", requested],
+                          stdout=subprocess.DEVNULL).returncode:
+            raise SystemExit("Invalid branch name")
+        return requested
+    if not repo.exists():
+        return KALICO_BRANCH
+    result = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--quiet", "HEAD"],
+                            text=True, capture_output=True)
+    ref = result.stdout.strip()
+    if result.returncode or not ref.startswith("refs/heads/"):
+        raise SystemExit("Cannot determine the installed Kalico branch. Specify --branch NAME.")
+    return ref.removeprefix("refs/heads/")
 
 
 def clone_repo(url: str, dest: Path, *, branch: str | None, replace: bool) -> bool:
@@ -321,21 +404,30 @@ def pip_install_requirements(venv: Path, requirements: list[Path], *extra_packag
     ensure_pip_executable(venv)
 
 
-def latest_release_asset_info(repo: str, asset_name: str) -> tuple[str, dict]:
+def _fetch_github_release(repo: str, *, timeout=60, attempts=NETWORK_ATTEMPTS) -> dict:
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     log(f"fetching latest release metadata for {repo}")
+
     def attempt():
-        with open_url(url, timeout=60, headers={"Accept": "application/vnd.github+json"}) as response:
+        with open_url(url, timeout=timeout, headers={"Accept": "application/vnd.github+json"}) as response:
             return json.load(response)
 
     try:
-        release = retry_network(f"fetching release metadata for {repo}", attempt)
+        return retry_network(f"fetching release metadata for {repo}", attempt, attempts=attempts)
     except Exception as exc:
         raise SystemExit(f"failed to fetch release metadata for {repo}: {exc}") from exc
 
+
+def _release_label(release: dict, fallback: str = "latest") -> str:
+    return str(release.get("name") or "").strip() or str(release.get("tag_name") or fallback)
+
+
+def latest_release_asset_info(repo: str, asset_name: str) -> tuple[str, dict]:
+    release = _fetch_github_release(repo)
+
     for asset in release.get("assets", []):
         if asset.get("name") == asset_name:
-            return release.get("tag_name", "unknown"), asset
+            return _release_label(release, "unknown"), asset
 
     assets = ", ".join(asset.get("name", "?") for asset in release.get("assets", []))
     raise SystemExit(f"{repo} latest release has no {asset_name!r} asset; assets: {assets}")
@@ -381,11 +473,30 @@ def latest_release_asset(repo: str, asset_name: str) -> tuple[str, str]:
         raise SystemExit(f"failed to find the latest release of {repo}: {exc}") from exc
 
 
-def download(url: str, dest: Path) -> None:
+def download(url: str, dest: Path, progress=None) -> None:
     def attempt():
-        with open_url(url, timeout=300) as response:
-            with dest.open("wb") as handle:
-                shutil.copyfileobj(response, handle)
+        with open_url(url, timeout=300) as response, dest.open("wb") as handle:
+            headers = getattr(response, "headers", None) or {}
+            total = int(headers.get("Content-Length", "0") or "0")
+            show = sys.stdout.isatty() and total >= 1024 * 1024
+            downloaded = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                downloaded += len(chunk)
+                if progress and total:
+                    progress(min(100, downloaded * 100 // total))
+                if show:
+                    pct = min(100, downloaded * 100 // total)
+                    print(
+                        f"\r\033[K  {pct:3d}%  {downloaded / 1048576:.1f}/{total / 1048576:.1f} MB",
+                        end="",
+                        flush=True,
+                    )
+            if show:
+                print(flush=True)
 
     try:
         retry_network(f"downloading {url}", attempt)
@@ -443,6 +554,243 @@ def install_bootstrap_update() -> bool:
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def _load_swap_module():
+    if not SWAP_INSTALL_PATH.is_file():
+        raise SystemExit(f"{SWAP_INSTALL_PATH} not found")
+    loader = importlib.machinery.SourceFileLoader("_k2_swap_lib", str(SWAP_INSTALL_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
+    return mod
+
+
+def _sha256_file(path: Path, offset: int = 0, length: int | None = None) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        if offset:
+            handle.seek(offset)
+        remaining = length
+        while True:
+            chunk_size = 1024 * 1024 if remaining is None else min(1024 * 1024, remaining)
+            if chunk_size <= 0:
+                break
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+    return h.hexdigest()
+
+
+def _write_kernel_slot(src: Path, slot: int, expected_size: int) -> None:
+    if expected_size > KERNEL_SLOT_SIZE:
+        raise SystemExit(
+            f"kernel image is {expected_size} bytes, exceeds {KERNEL_SLOT_SIZE}-byte limit"
+        )
+    offset = slot * KERNEL_SLOT_SIZE
+    with src.open("rb") as fin, RV_DATA_DEV.open("r+b") as fout:
+        fout.seek(offset)
+        written = 0
+        while True:
+            chunk = fin.read(1024 * 1024)
+            if not chunk:
+                break
+            fout.write(chunk)
+            written += len(chunk)
+        if written != expected_size:
+            raise SystemExit(f"short write to {RV_DATA_DEV}: {written} != {expected_size}")
+        fout.flush()
+        os.fsync(fout.fileno())
+
+
+# Cross-version contract: k2-updater (shipped in the OS image) imports
+# _fetch_firmware_release, _sha256_file, _load_swap_module,
+# install_firmware_update(progress=, before_flash=, expected=),
+# update_k2_configs(manage_services=), modified_shipped_configs,
+# kalico_branch, clone_repo, pip_install_requirements,
+# verify_cartographer_package, k2_config_source, detect_k2_model,
+# service_control, main() with --replace, --branch and --mount, setup_running,
+# cartographer_connected (replaced during setup), cartographer_enabled,
+# cartographer_mount, set_cartographer(mount=, restart=), MOUNT_PRESETS, MANAGED_PATHS,
+# SETUP_PENDING, KALICO_BRANCH, K2_MODELS, KALICO_PENDING, USER_CONFIG_FILES, ROOT,
+# CONFIG_DIR, PRINTER_DATA, P14_CUSTOM_MOUNT, RV_DATA_DEV, KERNEL_SLOT_SIZE,
+# FIRMWARE_RELEASE_REPO, and KALICO_REPO.
+def _fetch_firmware_release(**options) -> tuple[str, dict[str, dict]]:
+    release = _fetch_github_release(FIRMWARE_RELEASE_REPO, **options)
+    tag = _release_label(release, "latest")
+    by_name = {
+        a.get("name"): a
+        for a in (release.get("assets") or [])
+        if isinstance(a, dict)
+    }
+    files = {}
+    for name in ("rootfs.sqsh", "kernel.img"):
+        asset = by_name.get(name)
+        if asset is None:
+            raise SystemExit(f"release {tag} has no {name}")
+        match = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest") or ""))
+        size = asset.get("size")
+        if not match or not isinstance(size, int) or size <= 0:
+            raise SystemExit(f"release {tag} lists no SHA-256 or size for {name}")
+        files[name] = {
+            "url": asset["browser_download_url"],
+            "sha256": match.group(1),
+            "size": size,
+        }
+    return tag, files
+
+
+def _download_verified(info: dict, dest: Path, progress=None) -> None:
+    download(info["url"], dest, progress)
+    actual_size = dest.stat().st_size
+    actual_sha = _sha256_file(dest)
+    if actual_size != info["size"] or actual_sha != info["sha256"]:
+        raise SystemExit(
+            f"download verification failed for {dest.name}: "
+            f"{actual_size}B {actual_sha} != {info['size']}B {info['sha256']}"
+        )
+    with dest.open("rb") as f:
+        os.fsync(f.fileno())
+
+
+def _slot_matches_release(p14: Path, slot: int, rootfs_info: dict, kernel_info: dict) -> tuple[bool, bool]:
+    rootfs_path = p14 / ".k2-images" / str(slot) / "rootfs.sqsh"
+    rootfs_ok = (
+        rootfs_path.is_file()
+        and rootfs_path.stat().st_size == rootfs_info["size"]
+        and _sha256_file(rootfs_path) == rootfs_info["sha256"]
+    )
+    kernel_ok = (
+        _sha256_file(
+            RV_DATA_DEV,
+            offset=slot * KERNEL_SLOT_SIZE,
+            length=kernel_info["size"],
+        )
+        == kernel_info["sha256"]
+    )
+    return rootfs_ok, kernel_ok
+
+
+def _confirm_firmware_update(tag: str) -> None:
+    log("The printer will restart when the update is done.")
+    try:
+        answer = input(f"\n  \033[36m›\033[0m Update firmware to {tag}? [Y/n]: ").strip().lower()
+    except EOFError:
+        answer = "n"
+    if answer not in {"", "y", "yes"}:
+        raise SystemExit("firmware update cancelled")
+
+
+def _check_rv_data() -> None:
+    cmdline = PROC_CMDLINE.read_text(encoding="utf-8", errors="replace")
+    if "rv_data@mmcblk0p13" not in cmdline:
+        raise SystemExit("unexpected partition map: missing rv_data@mmcblk0p13 in /proc/cmdline")
+    if not RV_DATA_DEV.exists():
+        raise SystemExit(f"missing kernel partition {RV_DATA_DEV}")
+    with RV_DATA_DEV.open("rb") as f:
+        size = f.seek(0, os.SEEK_END)
+    if size < 2 * KERNEL_SLOT_SIZE:
+        raise SystemExit(f"{RV_DATA_DEV} is too small ({size} bytes; need {2 * KERNEL_SLOT_SIZE})")
+
+
+def install_firmware_update(*, yes: bool = False, progress=None, before_flash=None, expected=None) -> tuple[bool, str]:
+    if not P14_CUSTOM_MOUNT.is_mount():
+        raise SystemExit(
+            "This install uses the old A/B layout. "
+            "Run `swap`, then run the installer once to switch to in-place updates."
+        )
+    _check_rv_data()
+    swap = _load_swap_module()
+    swap.ignore_sighup()
+    running_slot = swap.detect_running_slot()
+    if running_slot not in (0, 1):
+        raise SystemExit("cannot determine active custom slot from /dev/loop0")
+
+    with swap.firmware_lock(P14_CUSTOM_MOUNT):
+        _, infos = swap.read_env_blobs()
+        _, live_info = swap.select_current_env(infos, "live env")
+        next_slot = live_info["values"].get("k2_slot")
+        if next_slot != str(running_slot):
+            raise SystemExit("A firmware update is already staged; reboot to apply it.")
+
+        tag, files = _fetch_firmware_release()
+        rootfs_info = files["rootfs.sqsh"]
+        kernel_info = files["kernel.img"]
+        if expected and expected != (rootfs_info["sha256"], kernel_info["sha256"]):
+            raise SystemExit("A new release appeared. Check for updates again.")
+        if kernel_info["size"] > KERNEL_SLOT_SIZE:
+            raise SystemExit(f"release {tag} kernel.img exceeds 16 MiB limit")
+
+        active_rootfs_ok, active_kernel_ok = _slot_matches_release(
+            P14_CUSTOM_MOUNT, running_slot, rootfs_info, kernel_info
+        )
+        if active_rootfs_ok and active_kernel_ok:
+            log(f"firmware is already up to date ({tag})")
+            return False, tag
+
+        if not yes:
+            _confirm_firmware_update(tag)
+
+        target_slot = 1 - running_slot
+        target_dir = P14_CUSTOM_MOUNT / ".k2-images" / str(target_slot)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        rootfs_tmp = target_dir / "rootfs.sqsh.tmp"
+        kernel_tmp = target_dir / "kernel.img.tmp"
+        # Reclaim partial downloads left by an interrupted run before checking space.
+        rootfs_tmp.unlink(missing_ok=True)
+        kernel_tmp.unlink(missing_ok=True)
+
+        free_bytes = shutil.disk_usage(P14_CUSTOM_MOUNT).free
+        needed = rootfs_info["size"] + kernel_info["size"] + FIRMWARE_SPACE_MARGIN
+        if free_bytes < needed:
+            raise SystemExit(
+                f"need {needed // (1024 * 1024)} MiB free on UDISK, "
+                f"only {free_bytes // (1024 * 1024)} MiB available"
+            )
+
+        try:
+            log(f"downloading system image ({tag}, {rootfs_info['size'] // (1024 * 1024)} MiB)...")
+            _download_verified(rootfs_info, rootfs_tmp,
+                               (lambda pct: progress("downloading_rootfs", pct)) if progress else None)
+            os.replace(rootfs_tmp, target_dir / "rootfs.sqsh")
+            swap._fsync_dir(target_dir)
+
+            log(f"downloading kernel ({tag})...")
+            _download_verified(kernel_info, kernel_tmp,
+                               (lambda pct: progress("downloading_kernel", pct)) if progress else None)
+            if before_flash:
+                before_flash()
+            if progress:
+                progress("flashing", None)
+            log("flashing kernel...")
+            _write_kernel_slot(kernel_tmp, target_slot, kernel_info["size"])
+
+            swap.write_blob_file(target_dir / "release", (tag + "\n").encode())
+
+            # Ask initramfs to remove any copied-up bootstrap/swap in the shared
+            # overlay before mounting OverlayFS on the next boot.
+            swap.write_blob_file(P14_CUSTOM_MOUNT / ".k2-images" / ".clear-overlay-bins", b"1\n")
+
+            swap.write_next_env(
+                {
+                    "boot_partition": swap.RV_DATA_PARTITION_NAME,
+                    "boot_normal": swap.custom_boot_normal(target_slot),
+                    "k2_slot": str(target_slot),
+                }
+            )
+            return True, tag
+        finally:
+            rootfs_tmp.unlink(missing_ok=True)
+            kernel_tmp.unlink(missing_ok=True)
 
 
 def extract_zip(zip_path: Path, dest: Path, *, replace: bool) -> None:
@@ -593,6 +941,14 @@ WEBCAMS = (
 )
 
 
+def moonraker_crashed() -> bool:
+    """Whether Moonraker is dead or in a crash loop, not just slow to start."""
+    result = subprocess.run(["systemctl", "show", "moonraker", "--property=ActiveState,NRestarts"],
+                            text=True, capture_output=True)
+    state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    return state.get("ActiveState") in ("failed", "inactive") or int(state.get("NRestarts") or 0) > 1
+
+
 def install_webcam() -> None:
     log("waiting for Moonraker...")
     if not wait_for_moonraker():
@@ -612,9 +968,13 @@ def install_webcam() -> None:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            result = json.load(resp)
-        uid = result["result"]["webcam"]["uid"]
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                result = json.load(resp)
+            uid = result["result"]["webcam"]["uid"]
+        except (OSError, ValueError, KeyError) as exc:
+            log_warn(f"could not register webcam '{webcam['name']}' ({exc}); try bootstrap --add-webcam")
+            continue
         log(f"registered webcam '{webcam['name']}' ({webcam['stream_url']}) uid={uid}")
 
 
@@ -638,6 +998,8 @@ def backup_config_dir() -> Path | None:
         suffix += 1
         dest = dest.with_name(f"{stamp}-{suffix}")
     dest.mkdir(parents=True)
+    # Moonraker warns about folders moved in before it has seen the new one.
+    time.sleep(1)
     moved = []
     try:
         for item in items:
@@ -756,6 +1118,7 @@ def k2_config_source(model: str | None) -> Path:
         raise SystemExit(f"{label} configs at {src} are incomplete (no {', '.join(missing)}); update Kalico first")
     if not _probe_stack_pattern().search(printer_cfg.read_text(encoding="utf-8")):
         raise SystemExit(f"{printer_cfg} has no {PROBE_STACK_BEGIN} / {PROBE_STACK_END} markers; update Kalico first")
+    check_probe_configs(src)
     _headers, missing, _files = _walk_config(src)
     if missing:
         raise SystemExit(f"{label} configs at {src} include missing files ({', '.join(missing)}); update Kalico first")
@@ -842,7 +1205,7 @@ def save_config_options(blob: str) -> set[tuple[str, str]]:
             section = line[1:].split("]", 1)[0].strip()
         elif section is not None:
             options.add((section, SAVE_CONFIG_OPTION_RE.sub("", line).lower()))
-    # Probe-mode switching regex-edits this line, so it must stay active.
+    # The hardware includes own the default probe, even after SAVE_CONFIG.
     return {opt for opt in options if opt[1] != "register_as_probe"}
 
 
@@ -903,30 +1266,15 @@ def verify_cartographer_package() -> None:
 PROBE_STACK_BEGIN = "# BEGIN_PROBE_STACK"
 PROBE_STACK_END = "# END_PROBE_STACK"
 PROBE_CONFIG_FILES = ("prtouch.cfg", "cartographer.cfg")
-# mode: (label, active config -> register_as_probe)
-PROBE_MODES = {
-    "carto": (
-        "carto (owns probe, prtouch not loaded)",
-        {"cartographer.cfg": True},
-    ),
-    "mix": (
-        "mix (carto owns probe, prtouch still loaded)",
-        {"cartographer.cfg": True, "prtouch.cfg": False},
-    ),
-    "prtouch": (
-        "prtouch (owns probe, carto not loaded)",
-        {"prtouch.cfg": True},
-    ),
-}
 
 
-def _probe_stack_block(mode: str) -> str:
-    active = PROBE_MODES[mode][1]
-    body = "".join(
-        f"{'' if filename in active else '# '}[include {filename}]\n"
-        for filename in PROBE_CONFIG_FILES
+def _probe_stack_block(enabled: bool) -> str:
+    return (
+        f"{PROBE_STACK_BEGIN}\n"
+        "[include prtouch.cfg]\n"
+        f"{'' if enabled else '# '}[include cartographer.cfg]\n"
+        f"{PROBE_STACK_END}"
     )
-    return f"{PROBE_STACK_BEGIN}\n{body}{PROBE_STACK_END}"
 
 
 def _probe_stack_pattern() -> re.Pattern[str]:
@@ -963,10 +1311,6 @@ def _include_specs(text: str) -> list[str]:
     return [h[len("include "):].strip() for h in _config_headers(text) if h.startswith("include ")]
 
 
-def _include_active(block: str, filename: str) -> bool:
-    return filename in _include_specs(block)
-
-
 def _walk_config(folder: Path) -> tuple[list[str], list[str], set[str]]:
     """Section headers in printer.cfg and everything it includes, include specs
     that name no file, and every file read, resolving includes the way Kalico does."""
@@ -994,99 +1338,69 @@ def _walk_config(folder: Path) -> tuple[list[str], list[str], set[str]]:
     return headers, missing, seen
 
 
-def _get_rap(path: Path) -> bool | None:
-    if not path.is_file():
-        return None
-    match = re.search(r"^register_as_probe\s*:\s*(\S+)", path.read_text(encoding="utf-8"), re.M)
-    if match is None:
-        return None
-    value = match.group(1).lower()
-    if value in ("1", "true", "yes", "on"):
+def cartographer_enabled(folder: Path) -> bool | None:
+    """Keep the configured hardware even if USB is absent during an update."""
+    _headers, _missing, files = _walk_config(folder)
+    if os.path.abspath(folder / "cartographer.cfg") in files:
         return True
-    if value in ("0", "false", "no", "off"):
+    if os.path.abspath(folder / "prtouch.cfg") in files:
         return False
     return None
 
 
-def _set_rap(path: Path, enabled: bool) -> None:
-    if not path.is_file():
-        raise SystemExit(f"missing config file: {path}")
-    text = path.read_text(encoding="utf-8")
-    new_text, n = re.subn(
-        r"^register_as_probe\s*:.*$",
-        f"register_as_probe: {'True' if enabled else 'False'}",
-        text,
-        count=1,
-        flags=re.M,
-    )
-    if n != 1:
-        raise SystemExit(f"register_as_probe not found in {path}")
-    path.write_text(new_text, encoding="utf-8")
+MOUNT_PRESETS = {
+    "stranula": "Stranula",
+    "jimmyv": "JimmyV",
+    "jimmyv-3do": "JimmyV (3DO camera)",
+    "other": "Other",
+}
+MOUNT_INCLUDE = re.compile(r"^\[include[ \t]+mounts/([^\]/]+)\.cfg[ \t]*\]", re.M)
+NO_SPACER_NOTE = "The default configuration assumes no Y-endstop spacer."
 
 
-def _validate_probe_config(path: Path) -> None:
-    if not path.is_file():
-        raise SystemExit(f"missing config file: {path}")
-    if not re.search(r"^register_as_probe\s*:.*$", path.read_text(encoding="utf-8"), re.M):
-        raise SystemExit(f"register_as_probe not found in {path}")
+def cartographer_mount(folder: Path) -> str | None:
+    # Read the preset even when Cartographer is disabled. User overrides stay separate.
+    cfg = folder / "cartographer.cfg"
+    if not cfg.is_file():
+        return None
+    mounts = MOUNT_INCLUDE.findall(cfg.read_text(encoding="utf-8"))
+    if len(mounts) != 1:
+        return None
+    return mounts[0]
 
 
-def get_probe_mode() -> str | None:
-    _printer_cfg, text = _read_printer_cfg()
-    match = _probe_stack_pattern().search(text)
-    assert match is not None  # validated by _read_printer_cfg
-    block = match.group(1)
-    active = {
-        filename
-        for filename in PROBE_CONFIG_FILES
-        if _include_active(block, filename)
-    }
-    for mode, (_label, configs) in PROBE_MODES.items():
-        if active == set(configs):
-            return mode
-    return None
+def mount_note(enabled: bool, mount: str | None) -> str:
+    if not enabled:
+        return NO_SPACER_NOTE
+    if mount == "other":
+        return "Set your mount's values in overrides.cfg before homing."
+    if mount in MOUNT_PRESETS:
+        spacer = "a 5.8 mm" if mount == "stranula" else "no"
+        return f"The {MOUNT_PRESETS[mount]} preset assumes {spacer} Y-endstop spacer."
+    if mount is not None:
+        return f"Using custom mount preset ({mount}); check your Y-endstop spacer settings before homing."
+    return "Check your mount and Y-endstop spacer settings before homing."
 
 
-def _probe_mode_rap_matches(mode: str) -> bool:
-    return all(
-        _get_rap(CONFIG_DIR / filename) is enabled
-        for filename, enabled in PROBE_MODES[mode][1].items()
-    )
+def report_cartographer() -> None:
+    enabled = cartographer_enabled(CONFIG_DIR)
+    if enabled is None:
+        raise SystemExit("Could not determine Cartographer configuration from printer.cfg")
+    mount = cartographer_mount(CONFIG_DIR)
+    success("Cartographer enabled" if enabled else "Cartographer disabled")
+    if not enabled and mount:
+        log(f"Saved mount preset: {MOUNT_PRESETS.get(mount, mount)}")
+    log(mount_note(enabled, mount))
 
 
-def _rewrite_probe_stack(mode: str) -> None:
-    printer_cfg, text = _read_printer_cfg()
-    new_text, n = _probe_stack_pattern().subn(_probe_stack_block(mode), text, count=1)
-    if n != 1:
-        raise SystemExit(f"failed to rewrite probe stack markers in {printer_cfg}")
-    printer_cfg.write_text(new_text, encoding="utf-8")
-
-
-CARTO_MOUNT_NOTE = (
-    "Cartographer mount: Y homes against the 5.8 mm Y-endstop spacer (cartographer.cfg). "
-    "Fit the spacer, or Y is 5.8 mm off."
-)
-NO_SPACER_NOTE = (
-    "Cartographer not loaded: Y homes without a Y-endstop spacer. Remove the spacer if one "
-    "is fitted, or Y is 5.8 mm off and rear moves can hit the frame."
-)
-
-
-def y_spacer_note(mode: str) -> str:
-    """What Y expects in this mode: set by the Cartographer mount config when it is loaded."""
-    return CARTO_MOUNT_NOTE if "cartographer.cfg" in PROBE_MODES[mode][1] else NO_SPACER_NOTE
-
-
-def report_probe_mode() -> None:
-    if not CONFIG_DIR.is_dir():
-        raise SystemExit(f"config dir not found: {CONFIG_DIR}")
-    current = get_probe_mode()
-    if current is None:
-        raise SystemExit("could not determine probe mode from printer.cfg probe stack")
-    success(f"Probe mode: {current} — {PROBE_MODES[current][0]}")
-    log(y_spacer_note(current))
-    if not _probe_mode_rap_matches(current):
-        log_warn("register_as_probe flags do not match this stack; re-run with an explicit mode to fix")
+def replace_text(path: Path, text: str) -> None:
+    """Write a config so a power cut leaves the old file or the new one."""
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as out:
+        out.write(text)
+        out.flush()
+        os.fsync(out.fileno())
+    tmp.replace(path)
 
 
 def use_cartographer_link() -> bool:
@@ -1105,63 +1419,50 @@ def use_cartographer_link() -> bool:
         option = re.match(r"(serial\s*[:=]\s*)(\S+)(.*)", line, re.DOTALL)
         if section == "mcu cartographer" and option and option.group(2) == CARTOGRAPHER_SHIPPED_SERIAL:
             lines[index] = option.group(1) + CARTOGRAPHER_LINK + option.group(3)
-            cfg.write_text("".join(lines), encoding="utf-8")
+            replace_text(cfg, "".join(lines))
             log(f"cartographer.cfg: serial {CARTOGRAPHER_LINK}")
             return True
     return False
 
 
-def set_probe_mode(mode: str, *, restart: bool = True, quiet: bool = False) -> bool:
-    if mode not in PROBE_MODES:
-        raise SystemExit(f"invalid probe mode {mode!r}; expected one of {tuple(PROBE_MODES)}")
-    if not CONFIG_DIR.is_dir():
-        raise SystemExit(f"config dir not found: {CONFIG_DIR}")
-    use_cartographer_link()
+def check_probe_configs(folder: Path) -> None:
+    nozzle = folder / "prtouch.cfg"
+    carto = folder / "cartographer.cfg"
+    if nozzle.is_file() and carto.is_file():
+        headers = _config_headers(nozzle.read_text(encoding="utf-8"))
+        probe = "load_cell_probe" if "load_cell_probe" in headers else "prtouch"
+        if "probe_selection" in headers and probe in _config_headers(carto.read_text(encoding="utf-8")):
+            return
+    raise SystemExit("Probe configs are out of date. Update Kalico first, then run bootstrap --update configs.")
 
-    warning = y_spacer_note(mode)
-    if mode == "prtouch":
-        warning += "\n  Remove any Cartographer entries from printer.cfg's SAVE_CONFIG block before using PRTouch."
-    if not quiet:
-        log_warn(warning)
-    label, configs = PROBE_MODES[mode]
-    if get_probe_mode() == mode and _probe_mode_rap_matches(mode):
-        if not quiet:
-            success(f"Already set to {label}")
-        return False
 
-    config_updates = [
-        (CONFIG_DIR / filename, enabled)
-        for filename, enabled in configs.items()
-    ]
-    for path, _enabled in config_updates:
-        _validate_probe_config(path)
-
-    if not quiet:
-        log(f"Switching to {label}")
-    _rewrite_probe_stack(mode)
-    for path, enabled in config_updates:
-        _set_rap(path, enabled)
-
-    if restart:
+def set_cartographer(enabled: bool, *, mount: str | None = None, restart: bool = True) -> None:
+    printer_cfg, text = _read_printer_cfg()
+    check_probe_configs(CONFIG_DIR)
+    current = cartographer_mount(CONFIG_DIR)
+    selected = mount or current
+    if mount and current is None:
+        raise SystemExit("Mount presets require updated configs. Update Kalico first, then run bootstrap --update configs.")
+    if selected and (enabled or mount) and not (CONFIG_DIR / "mounts" / f"{selected}.cfg").is_file():
+        hint = " Update Kalico first, then run bootstrap --update configs." if selected in MOUNT_PRESETS else ""
+        raise SystemExit(f"Missing mounts/{selected}.cfg.{hint}")
+    if selected != current:
+        cfg = CONFIG_DIR / "cartographer.cfg"
+        body = cfg.read_text(encoding="utf-8")
+        replace_text(cfg, MOUNT_INCLUDE.sub(f"[include mounts/{selected}.cfg]", body))
+    new_text = _probe_stack_pattern().sub(_probe_stack_block(enabled), text, count=1)
+    link_changed = use_cartographer_link()
+    if new_text != text:
+        replace_text(printer_cfg, new_text)
+    if not restart:
+        return
+    log_warn(mount_note(enabled, selected))
+    if enabled and selected != current:
+        log_warn("If you swapped the actual mount, calibrate the probe again before homing.")
+    if new_text != text or (enabled and (link_changed or selected != current)):
         with step("Restarting Klipper"):
             service_control("restart", ["klipper"])
-    if not quiet:
-        success(f"Switched to {label}")
-    return True
-
-
-def legacy_probe_mode(folder: Path) -> str | None:
-    """The probe mode of a printer.cfg from before the probe-stack markers:
-    which probe configs Kalico would load, through any include path."""
-    _headers, _missing, files = _walk_config(folder)
-    active = {
-        filename for filename in PROBE_CONFIG_FILES
-        if os.path.abspath(folder / filename) in files
-    }
-    for mode, (_label, configs) in PROBE_MODES.items():
-        if active == set(configs):
-            return mode
-    return None
+    success("Cartographer enabled" if enabled else "Cartographer disabled")
 
 
 def cartographer_connected() -> bool:
@@ -1172,90 +1473,126 @@ def cartographer_connected() -> bool:
         return False
 
 
-def choose_probe_mode() -> None:
-    """Configs ship in prtouch mode; a connected Cartographer gets mix.
-    carto alone is only ever set by hand (bootstrap --probe carto)."""
-    if cartographer_connected():
-        set_probe_mode("mix", restart=False, quiet=True)
-        log(f"Cartographer found: probe mode {PROBE_MODES['mix'][0]} (bootstrap --probe changes it)")
-        log_warn(y_spacer_note("mix"))
-    else:
-        set_probe_mode("prtouch", restart=False, quiet=True)
-        log(f"no Cartographer found: probe mode {PROBE_MODES['prtouch'][0]}")
-        log(y_spacer_note("prtouch"))
-
-
-def _has_stepper_z1(folder: Path) -> bool:
-    """A K2 Plus config has two Z motors; a K2 Pro config has one."""
-    headers, _missing, _files = _walk_config(folder)
-    return any(header.strip() == "stepper_z1" for header in headers)
+def configure_cartographer(mount: str | None = None) -> None:
+    enabled = cartographer_connected()
+    set_cartographer(enabled, mount=mount, restart=False)
+    log("Cartographer detected and enabled" if enabled else "No Cartographer detected")
+    log_warn(mount_note(enabled, cartographer_mount(CONFIG_DIR)))
+    if enabled and not mount:
+        log("For other mounts, check bootstrap --help and select a preset before homing.")
 
 
 # An update keeps the user's copy; stock only fills in a missing one.
 USER_CONFIG_FILES = ("overrides.cfg", "moonraker.conf")
 
 
-def update_k2_configs(src: Path) -> None:
+def modified_shipped_configs(originals: dict[str, str], target_names) -> list[str]:
+    """Compare the whole overwrite set, allowing only changes bootstrap or SAVE_CONFIG makes."""
+    folder = CONFIG_DIR
+    printer = folder / "printer.cfg"
+    if not printer.is_file():
+        return ["printer.cfg"]
+    _, blob = split_save_config(printer.read_text(encoding="utf-8"))
+    saved = save_config_options(blob) if blob else set()
+    mount = cartographer_mount(folder)
+    changed = []
+    for name in sorted(set(originals) | set(target_names)):
+        path = folder / name
+        if path.is_symlink():
+            changed.append(name)
+            continue
+        if name not in originals:
+            if path.exists():
+                changed.append(name)
+            continue
+        if not path.is_file():
+            changed.append(name)
+            continue
+        expected = originals[name]
+        live = path.read_text(encoding="utf-8")
+        if name == "printer.cfg":
+            live, _ = split_save_config(live)
+            expected, _ = split_save_config(expected)
+            enabled = "[include cartographer.cfg]" in live.splitlines()
+            expected = _probe_stack_pattern().sub(_probe_stack_block(enabled), expected, count=1)
+        if name == "cartographer.cfg":
+            if mount and (folder / "mounts" / f"{mount}.cfg").is_file():
+                expected = MOUNT_INCLUDE.sub(f"[include mounts/{mount}.cfg]", expected)
+            expected = expected.replace("serial: " + CARTOGRAPHER_SHIPPED_SERIAL,
+                                        "serial: " + CARTOGRAPHER_LINK)
+            live = live.replace("serial: " + CARTOGRAPHER_SHIPPED_SERIAL,
+                                "serial: " + CARTOGRAPHER_LINK)
+        commented, _ = comment_superseded_options(expected, saved)
+        if live.rstrip() not in (expected.rstrip(), commented.rstrip()):
+            changed.append(name)
+    return changed
+
+
+def stamp_configs(src: Path) -> None:
+    stamp = CONFIG_DIR / ".k2-config-rev"
+    stamp.unlink(missing_ok=True)
+    repo = src.parent.parent
+    if not (repo / ".git").exists():
+        return
+    revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True)
+    stamp.write_text(revision, encoding="ascii")
+
+
+def update_k2_configs(src: Path, *, manage_services=True) -> Path | None:
     if not CONFIG_DIR.is_dir():
         raise SystemExit(f"config dir not found: {CONFIG_DIR}")
 
-    probe_mode = None
-    detect_error = None
-    try:
-        probe_mode = get_probe_mode()
-    except SystemExit as exc:
-        detect_error = str(exc).replace(str(CONFIG_DIR / "printer.cfg"), "printer.cfg")
-    if probe_mode is None and detect_error is not None:
-        probe_mode = legacy_probe_mode(CONFIG_DIR)
-        if probe_mode:
-            log(f"no probe stack markers; keeping probe mode {probe_mode} from printer.cfg's includes")
-    if probe_mode is None:
-        if detect_error is None:
-            detect_error = "printer.cfg probe stack is not carto, mix, or prtouch"
-        log_warn(f"Could not detect current probe mode ({detect_error}); choosing it from the hardware")
+    enabled = cartographer_enabled(CONFIG_DIR)
+    if enabled is None:
+        log_warn("Could not determine Cartographer configuration, checking USB")
 
     printer_cfg = CONFIG_DIR / "printer.cfg"
     blob = None
     if printer_cfg.is_file():
         _, blob = split_save_config(printer_cfg.read_text(encoding="utf-8"))
 
-    # Read the old model where its relative includes still resolve.
-    other_model = printer_cfg.is_file() and _has_stepper_z1(CONFIG_DIR) != _has_stepper_z1(src)
-
-    service_control("stop", ["moonraker", "klipper"])
+    if manage_services:
+        service_control("stop", ["klipper"])
     backup = None
     try:
         backup = backup_config_dir()
         install_k2_configs(src)
-        _carry_over_configs(src, backup, blob, probe_mode, other_model)
+        _carry_over_configs(src, backup, blob, enabled)
+        stamp_configs(src)
     except BaseException:
         # Any failure after the move: put the working configs back and restart.
         if backup is not None:
             restore_config_backup(backup)
-        service_control("start", ["klipper", "moonraker"])
         raise
-    service_control("start", ["klipper", "moonraker"])
+    finally:
+        if manage_services:
+            service_control("start", ["klipper"])
+    if enabled and backup is not None and cartographer_mount(backup) is None:
+        mount = cartographer_mount(CONFIG_DIR)
+        if mount in MOUNT_PRESETS:
+            log_warn(
+                f"Cartographer mount set to {MOUNT_PRESETS[mount]}, which assumes "
+                f"{'a 5.8 mm' if mount == 'stranula' else 'no'} Y-endstop spacer. If yours is different, "
+                "change it before homing: bootstrap --cartographer enable --mount jimmyv "
+                "(or jimmyv-3do, other), or in Fluidd on the Tune page."
+            )
+    return backup
 
 
-def _carry_over_configs(
-    src: Path, backup: Path | None, blob: str | None, probe_mode: str | None, other_model: bool
-) -> None:
-    """Bring a user's overrides, extra files, SAVE_CONFIG and probe mode into the new configs."""
-    other_model = other_model and backup is not None
-    if other_model:
-        # Overrides and SAVE_CONFIG values tuned against the other model's
-        # configs (travel limits, pins, Z) are not safe to carry over.
-        blob = None
-        log_warn(
-            f"The old configs (kept in {backup}) were for the other K2 model, so its overrides.cfg "
-            "and SAVE_CONFIG block were not carried over. Copy back only what fits this printer, "
-            "then calibrate again: bed mesh, Z offset and PID."
-        )
-
+def _carry_over_configs(src: Path, backup: Path | None, blob: str | None, enabled: bool | None) -> None:
+    """Bring a user's overrides, extra files, SAVE_CONFIG and Cartographer configuration into the new configs."""
     if backup is not None:
         stock_names = k2_config_names(src)
         for item in backup.iterdir():
-            if item.name == "overrides.cfg" and other_model:
+            if item.name == ".k2-config-rev":
+                continue
+            if item.name == "mounts" and item.is_dir() and (src / "mounts").is_dir():
+                # Preserve user files alongside shipped presets.
+                presets = {p.name for p in (src / "mounts").iterdir()}
+                shutil.copytree(
+                    item, CONFIG_DIR / "mounts", dirs_exist_ok=True,
+                    ignore=lambda path, names: presets if Path(path) == item else set(),
+                )
                 continue
             if item.name not in USER_CONFIG_FILES and item.name in stock_names:
                 continue
@@ -1280,7 +1617,7 @@ def _carry_over_configs(
         # Kalico lets active config values override SAVE_CONFIG, so comment out
         # shipped defaults the block supersedes (as a live SAVE_CONFIG would).
         saved = save_config_options(blob)
-        for name in sorted(p.name for p in src.glob("*.cfg")):
+        for name in sorted(str(p.relative_to(src)) for p in src.rglob("*.cfg")):
             if name == "overrides.cfg":
                 continue
             cfg = CONFIG_DIR / name
@@ -1293,13 +1630,23 @@ def _carry_over_configs(
                 cfg.write_text(body + (tail or ""), encoding="utf-8")
                 log(f"commented out {count} default option(s) in {name} superseded by SAVE_CONFIG")
 
-    if probe_mode and not other_model:
-        changed = set_probe_mode(probe_mode, restart=False, quiet=True)
-        if changed:
-            log(f"restored probe mode {PROBE_MODES[probe_mode][0]}")
+    if enabled is not None:
+        mount = cartographer_mount(backup) if backup else None
+        if mount and cartographer_mount(CONFIG_DIR) is None:
+            if enabled and mount != "stranula":
+                log_warn(
+                    f"Installed configs do not support mount presets; check your {MOUNT_PRESETS.get(mount, mount)} mount settings before homing"
+                )
+            mount = None
+        elif mount and mount not in MOUNT_PRESETS and not (CONFIG_DIR / "mounts" / f"{mount}.cfg").is_file():
+            log_warn(f"Missing custom mount preset mounts/{mount}.cfg; using default mount preset")
+            mount = None
+        set_cartographer(enabled, mount=mount, restart=False)
+        log("Kept Cartographer enabled" if enabled else "Kept Cartographer disabled")
+        if mount:
+            log(f"Kept mount preset: {MOUNT_PRESETS.get(mount, mount)}")
     else:
-        # A mode set up for the other model may need hardware this printer lacks.
-        choose_probe_mode()
+        configure_cartographer()
 
 
 def main() -> None:
@@ -1316,8 +1663,8 @@ def main() -> None:
         "--update",
         nargs="*",
         metavar="TARGET",
-        choices=["bootstrap", "configs"],
-        help="update bootstrap and/or k2 configs (configs keep SAVE_CONFIG, overrides.cfg, extra files, and probe mode); Kalico extras update with Klipper",
+        choices=["bootstrap", "configs", "firmware"],
+        help="update bootstrap, k2 configs, and/or firmware (OS + kernel in-place); bare --update updates bootstrap only",
     )
     mode.add_argument(
         "--set-timezone",
@@ -1330,19 +1677,36 @@ def main() -> None:
         help="register the webcams with Moonraker, then exit",
     )
     mode.add_argument(
-        "--probe",
+        "--cartographer",
         nargs="?",
-        const="",
-        default=None,
-        metavar="MODE",
-        help="show current probe stack, or set it to carto|mix|prtouch and restart klipper if changed",
+        const="status",
+        choices=("enable", "disable", "status"),
+        help="show Cartographer configuration, or enable/disable it and restart Klipper if changed",
+    )
+    parser.add_argument(
+        "--mount",
+        choices=tuple(MOUNT_PRESETS),
+        help="select a mount preset during setup or with --cartographer enable (default on setup: stranula)",
     )
     parser.add_argument(
         "--model",
         choices=sorted(K2_MODELS),
         help="which configs to install or update (default: the board this kernel booted as)",
     )
+    parser.add_argument(
+        "-y", "--yes",
+        action="store_true",
+        help="skip confirmation prompts (e.g. for --update firmware)",
+    )
+    parser.add_argument("--branch", help="Kalico branch to install (defaults to the current branch)")
     args = parser.parse_args()
+    installs_configs = (
+        not (args.set_timezone or args.add_webcam or args.cartographer)
+        and args.update is None
+        and (not args.replace or "configs" in args.replace)
+    )
+    if args.mount and args.cartographer != "enable" and not installs_configs:
+        parser.error("--mount requires --cartographer enable, or a setup that installs configs")
 
     def should_run(target: str) -> bool:
         if args.replace is None or len(args.replace) == 0:
@@ -1368,59 +1732,78 @@ def main() -> None:
         install_webcam()
         return
 
-    if args.probe is not None:
-        header("K2 Probe Mode")
-        if args.probe == "":
-            report_probe_mode()
-        elif args.probe not in PROBE_MODES:
-            raise SystemExit(
-                f"invalid probe mode {args.probe!r}; expected one of {tuple(PROBE_MODES)}"
-            )
+    if args.cartographer is not None:
+        header("K2 Cartographer")
+        if args.cartographer == "status":
+            report_cartographer()
         else:
-            set_probe_mode(args.probe)
+            set_cartographer(args.cartographer == "enable", mount=args.mount)
         return
 
     if args.update is not None:
+        require_root()
         update_bootstrap = not args.update or "bootstrap" in args.update
         update_configs = "configs" in args.update
+        update_firmware = "firmware" in args.update
         bootstrap_changed = False
+        firmware_updated = False
+        firmware_tag = ""
 
         header("K2 Update")
         if update_bootstrap:
-            require_root()
             with step("Updating bootstrap"):
                 bootstrap_changed = install_bootstrap_update()
-            if bootstrap_changed and update_configs:
+            if bootstrap_changed and (update_configs or update_firmware):
                 log("Relaunching updated bootstrap...")
                 os.execv(sys.argv[0], sys.argv)
                 return
 
         if update_configs:
-            require_root()
             with step("Updating configs"):
                 update_k2_configs(k2_config_source(args.model))
+
+        if update_firmware:
+            with step("Updating firmware"):
+                firmware_updated, firmware_tag = install_firmware_update(yes=args.yes)
 
         notes = []
         if update_bootstrap:
             notes.append("Bootstrap updated" if bootstrap_changed else "Bootstrap already current")
         if update_configs:
             notes.append("Configs updated")
+        if update_firmware:
+            notes.append(
+                f"Firmware updated to {firmware_tag}, rebooting..."
+                if firmware_updated
+                else f"Firmware already current ({firmware_tag})"
+            )
         success("; ".join(notes))
+        if firmware_updated:
+            time.sleep(2)
+            _load_swap_module().reboot_device()
         return
 
     preflight_bootstrap(replace=args.replace)
     header("K2 UDISK Bootstrap")
+    branch = kalico_branch(args.branch) if should_run("klipper") else None
     replace_helix = args.replace is not None and "helixscreen" in args.replace
-    only_replace_helix = set(args.replace or []) == {"helixscreen"}
+    needs_moonraker = should_run("moonraker") or should_run("moonraker-env") or should_run("configs")
+    needs_klipper = should_run("klipper") or should_run("klippy-env") or should_run("configs")
+    stop_services = (["moonraker"] if needs_moonraker else []) + (["klipper"] if needs_klipper else [])
+    start_services = (["klipper"] if needs_klipper else []) + (["moonraker"] if needs_moonraker else [])
 
     # Replacing configs in an existing Kalico checkout: refuse before anything
     # stops if that checkout has no configs for this printer.
     if should_replace("configs") and not should_replace("klipper") and (ROOT / "klipper" / "config").is_dir():
         k2_config_source(args.model)
 
-    if not only_replace_helix:
+    # Only first-time setups are marked: a printer with configs keeps its web UI.
+    if is_full_run() and (SETUP_PENDING.exists() or not CONFIG_DIR.exists()):
+        begin_setup()
+
+    if stop_services:
         with step("Stopping services"):
-            service_control("stop", SERVICES_TO_STOP)
+            service_control("stop", stop_services)
 
     ROOT.mkdir(parents=True, exist_ok=True)
 
@@ -1430,7 +1813,7 @@ def main() -> None:
 
     if should_run("klipper"):
         with step("Cloning Kalico (klipper)"):
-            clone_repo(KALICO_REPO, ROOT / "klipper", branch=KALICO_BRANCH, replace=should_replace("klipper"))
+            clone_repo(KALICO_REPO, ROOT / "klipper", branch=branch, replace=should_replace("klipper"))
 
     if should_run("moonraker"):
         with step("Cloning Moonraker"):
@@ -1484,22 +1867,25 @@ def main() -> None:
                         backup = backup_config_dir()
                     install_moonraker_asvc()
                     install_k2_configs(src)
-                    choose_probe_mode()
+                    configure_cartographer(args.mount)
+                    stamp_configs(src)
                 except BaseException:
                     if backup is not None:
                         restore_config_backup(backup)
                     if had_configs:
                         # The printer had working configs: run it on them again.
-                        service_control("start", SERVICES_TO_START)
+                        service_control("start", start_services)
                     raise
 
     if replace_helix:
         with step("Installing HelixScreen"):
             install_helixscreen()
 
-    if not only_replace_helix:
+    if start_services:
         with step("Starting services"):
-            service_control("start", SERVICES_TO_START)
+            service_control("start", start_services)
+            if _setup_marker is not None and not wait_for_moonraker() and moonraker_crashed():
+                raise SystemExit("Moonraker keeps crashing. See /mnt/UDISK/printer_data/logs/moonraker.log.")
 
     if replace_helix:
         with step("Restarting HelixScreen"):
@@ -1510,6 +1896,7 @@ def main() -> None:
         with step("Registering webcam"):
             install_webcam()
 
+    finish_setup()
     success("Bootstrap complete")
 
 

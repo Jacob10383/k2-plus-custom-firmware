@@ -58,6 +58,10 @@ class AutoAddressManager:
                 break
             reply = self._call(errors, "query address %d" % address,
                                client.query, address)
+            if reply is None and address in known:
+                # A1 can't find a box that still has its address
+                reply = self._call(errors, "query address %d again" % address,
+                                   client.query, address)
             if reply is None:
                 _klog(
                     'A2 query address=%d response=none', address, level=logging.info)

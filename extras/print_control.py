@@ -309,12 +309,15 @@ class PrintControl:
         # Taken before the queued moves drain, so an interrupt sent meanwhile
         # still ends the soak.
         tokens = hasattr(gcmd, "wait_while")
+        cancellable = hasattr(gcmd, "is_cancelled")
         counter = None if tokens else self.gcode.get_interrupt_counter()
         self.printer.lookup_object("toolhead").wait_moves()
         self.soak_end = self.reactor.monotonic() + minutes * 60.
         self.soak_report_now = True
 
         def soaking(eventtime):
+            if cancellable and gcmd.is_cancelled():
+                return False
             left = self._soak_left(eventtime)
             if left > 0.:
                 self._report_soak(prefix, left)
