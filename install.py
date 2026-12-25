@@ -781,6 +781,10 @@ def _copy_path(src, dest):
         shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=True)
     else:
         os.makedirs(os.path.dirname(dest), exist_ok=True)
+        # HelixScreen's updater links its settings into printer_data, and copy2
+        # cannot write a link over the release's own file.
+        if os.path.islink(src) and os.path.lexists(dest):
+            _remove_path(dest)
         shutil.copy2(src, dest, follow_symlinks=False)
 
 
