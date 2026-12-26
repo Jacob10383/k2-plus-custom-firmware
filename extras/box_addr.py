@@ -26,6 +26,7 @@ class AutoAddressResult:
     """Reachable and persisted identities plus nonfatal enumeration errors."""
 
     online: dict
+    device_types: dict
     known: dict
     errors: tuple
 
@@ -50,6 +51,7 @@ class AutoAddressManager:
                     "box %s has multiple persisted addresses: %s"
                     % (uniid.hex(), ",".join(str(item) for item in addresses)))
         online = {}
+        device_types = {}
         occupied = set()
         started_from_loader = set()
 
@@ -85,6 +87,7 @@ class AutoAddressManager:
             occupied.add(address)
             self._remember(known, address, uniid)
             online[address] = uniid
+            device_types[address] = reply.device_type
 
         # Discovery returns one unaddressed box at a time. Each successful
         # assignment removes it from discovery, so target_count remains a
@@ -122,13 +125,15 @@ class AutoAddressManager:
             _klog(
                 'A0 assign uid=%s address=%d source=%s', uniid.hex(), target,
                 "persisted" if preferred else "first-free", level=logging.info)
-            if not self._assign(client, errors, reply, target, pause):
+            verified = self._assign(client, errors, reply, target, pause)
+            if verified is None:
                 break
 
             _klog(
                 'A0 verified uid=%s address=%d', uniid.hex(), target, level=logging.info)
             self._remember(known, target, uniid)
             online[target] = uniid
+            device_types[target] = verified.device_type
             occupied.add(target)
 
         for uniid in started_from_loader - set(online.values()):
@@ -137,6 +142,7 @@ class AutoAddressManager:
             online=dict(sorted(online.items())),
             known=dict(sorted(known.items())),
             errors=tuple(errors),
+            device_types=dict(sorted(device_types.items())),
         )
         _klog(
             'enumeration complete online=%s known=%s errors=%s', {address: uniid.hex()
@@ -168,7 +174,7 @@ class AutoAddressManager:
                 "box %s answered discovery but was not online at startup"
                 % uniid.hex())
             return None, errors
-        if not self._assign(client, errors, reply, address, pause):
+        if self._assign(client, errors, reply, address, pause) is None:
             return None, errors
         _klog('reclaimed uid=%s address=%d', uniid.hex(), address)
         return address, errors
@@ -177,7 +183,7 @@ class AutoAddressManager:
         """Give a discovered box its address and verify it took.
 
         A box still in its loader is assigned and started first. Errors go
-        to errors; returns whether the box now answers at address.
+        to errors; returns the reply of the box now at address, or None.
         """
         uniid = discovered.uniid
         if discovered.mode:
@@ -187,7 +193,7 @@ class AutoAddressManager:
             self._call(
                 errors, "assign loader box %s to address %d"
                 % (uniid.hex(), address),
-                client.assign, uniid, address)
+                client.assign, uniid, address, discovered.device_type)
             self._call(
                 errors, "start app for box %s" % uniid.hex(),
                 client.start_app)
@@ -195,7 +201,7 @@ class AutoAddressManager:
                 pause(LOADER_TO_APP_SETTLE)
         assigned = self._call(
             errors, "assign box %s to address %d" % (uniid.hex(), address),
-            client.assign, uniid, address)
+            client.assign, uniid, address, discovered.device_type)
         verified = self._call(
             errors, "verify address %d" % address, client.query, address)
         if verified is None:
@@ -216,8 +222,8 @@ class AutoAddressManager:
             errors.append(
                 "address %d verification returned loader mode" % address)
         else:
-            return True
-        return False
+            return verified
+        return None
 
     @staticmethod
     def _known_addresses_by_id(known):

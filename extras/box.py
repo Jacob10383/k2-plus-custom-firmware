@@ -31,11 +31,14 @@ EXTERNAL_PROFILE_KEY = "external"
 # docs/box-status-api.md in the firmware repo). API_VERSION changes only on a
 # break clients must handle; API_REVISION on every additive schema change.
 API_VERSION = 1
-API_REVISION = 7
+API_REVISION = 8
 # A BOX_PRINT_MAP map is dropped if no print file loads within this time.
 NEXT_PRINT_MAP_TIMEOUT = 600.0
 SAFE_WIDGET_COMMANDS = frozenset((
     "BOX_PURGE",
+    "BOX_DRY",
+    "BOX_DRY_STOP",
+    "BOX_DRY_STATUS",
     "_BOX_SLOT_SET",
     "_BOX_SLOT_CLEAR",
     "_BOX_MATERIAL_SET",
@@ -56,6 +59,17 @@ POLL_START_DELAY = 5.0
 ACTIVE_POLL = 1.0
 IDLE_POLL = 5.0
 TOPOLOGY_POLL = 15.0
+DRYER_POLL = 5.0
+DRY_SIDES = {
+    "LEFT": box_protocol.DRY_SIDE_LEFT,
+    "RIGHT": box_protocol.DRY_SIDE_RIGHT,
+    "BOTH": box_protocol.DRY_SIDE_BOTH,
+}
+DRY_MODES = {
+    "DRY": box_protocol.DRY_MODE_DRY,
+    "DEHUMIDIFY": box_protocol.DRY_MODE_DEHUMIDIFY,
+    "UPDATE": box_protocol.DRY_MODE_UPDATE,
+}
 RFID_REFRESH = 30.0
 ERROR_BACKOFF = 10.0
 # Consecutive missed state reads before a CFS reports offline; one dropped
@@ -79,6 +93,18 @@ STATE_POLL = 0.1
 STATE_EVENT_DRAIN = 4
 LOAD_TIMEOUT = 45.0
 STAGE5_POLL = 0.1
+# A CFS 2 answers load stages 6 and 7 when its motor stops, about 6 s at worst.
+STAGE6_TIMEOUT = 5.0
+STAGE7_TIMEOUT = 2.0
+CFS2_STAGE_TIMEOUT = 10.0
+# Seating a CFS 2's filament: the extruder turns while the CFS pushes, as stock
+# does. The push starts a second in, once the gears are turning.
+CFS2_SEAT_ROUNDS = 3
+CFS2_SEAT_MM = 9.0
+CFS2_SEAT_FEED = 180.0
+# A CFS 2 refuses to load while it grabs or reads a spool just inserted. A tag
+# read can take a couple of minutes.
+CFS2_PRELOAD_WAIT = 240.0
 PATH_RETRACT_TIMEOUT = 45.0
 BUFFER_RETRACT_TIMEOUT = 7.0
 
@@ -107,6 +133,7 @@ PATH_SHORT_MM = 300.0
 
 CFS_COMMAND_FATAL_STATUSES = frozenset((
     box_protocol.STATUS_STAGE0_SENSOR_TIMEOUT,
+    box_protocol.STATUS_OTHER_SLOT_IN_HUB,
     box_protocol.STATUS_SLOT_EMPTY,
     box_protocol.STATUS_STAGE0_ODOMETER_TIMEOUT,
     box_protocol.STATUS_FEED_TIMEOUT,
@@ -609,6 +636,11 @@ class Box:
         self.serial = None
         self.drivers = {}
         self.box_ids = {}  # address -> UniID of each box online at enumeration
+        self.box_types = {}  # address -> device_type (0x01 CFS, 0x0A CFS 2)
+        self.box_dryer = {}  # address -> {side_mask: DryerQueryReply}
+        self.dryer_faults_logged = {}  # address -> (left_mask, right_mask)
+        self.last_dryer_refresh = 0.0
+        self.preload_held = {}  # CFS 2 address -> hold last sent
         self.address_errors = ()
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
@@ -616,6 +648,7 @@ class Box:
         self.tracking_epoch = 0
         self.tracking_owner = None
         self.path_owner = None
+        self.hotend_fed_mm = 0.0  # already done of the pending hotend feed
         self.tail_baseline = None
         self.tail_travel = None  # extruder mm since the tail's spool ran out
         self._clear_runout_state()
@@ -730,6 +763,12 @@ class Box:
             ("BOX_UNLOAD", self.cmd_unload, "Fully unload the active filament"),
             ("BOX_PURGE", self.change_engine.purge,
              "Purge LENGTH mm of the loaded filament; idle or paused"),
+            ("BOX_DRY", self.cmd_dry,
+             "Start or update CFS 2 chamber drying or dehumidifying"),
+            ("BOX_DRY_STOP", self.cmd_dry_stop,
+             "Stop CFS 2 drying or dehumidifying"),
+            ("BOX_DRY_STATUS", self.cmd_dry_status,
+             "Show CFS 2 dryer status"),
             ("BOX_DEBUG", self.cmd_debug, "Show complete box diagnostics"),
             ("BOX_BUFFER_RETRACT", self.cmd_buffer_retract,
              "Run the CFS buffer retract phase"),
@@ -815,9 +854,11 @@ class Box:
         self.store.migrate_slot_profiles(owners)
         self.store.set_known_addresses(result.known)
         self.box_ids = dict(result.online)
+        self.box_types = dict(result.device_types)
         self.drivers = {
             address: box_protocol.BoxDriver(
-                self.serial, address, on_bad_crc=self._observe_crc_error)
+                self.serial, address, on_bad_crc=self._observe_crc_error,
+                device_type=self.box_types[address])
             for address in sorted(result.online)
         }
         self.drivers_ready = True
@@ -1074,6 +1115,43 @@ class Box:
     def _slot_statuses(self, snap):
         return [self._slot_status(slot, snap) for slot in self.physical_slots]
 
+    def _is_cfs2(self, address):
+        return self.box_types.get(address) == box_protocol.DEVICE_TYPE_CFS2
+
+    def _dryer_zone_status(self, zone, query):
+        mode_code = (
+            query.mode if query is not None and query.status == box_protocol.STATUS_OK
+            else None)
+        sensor_fault = bool(zone.fault_mask & box_protocol.DRY_FAULT_SENSOR)
+        return {
+            "mode": None if mode_code is None else box_protocol.dryer_mode_name(mode_code),
+            "mode_code": mode_code,
+            "temp_c": None if sensor_fault else zone.temp_c,
+            "humidity_pct": None if sensor_fault else zone.humidity_pct,
+            "target_temp_c": (
+                query.target_temp_c if mode_code is not None else None),
+            "target_humidity_pct": (
+                query.target_humidity_pct if mode_code is not None else None),
+            "minutes": query.minutes if mode_code is not None else None,
+            "exhaust_fan": zone.exhaust_fan,
+            "faults": list(box_protocol.dryer_fault_names(zone.fault_mask)),
+            "fault_mask": zone.fault_mask,
+        }
+
+    def _dryer_status(self, address, reply):
+        dryer = None if reply is None else reply.dryer
+        if dryer is None:
+            return None
+        queries = self.box_dryer.get(address) or {}
+        return {
+            "ac_connected": dryer.ac_connected,
+            "mcu_temp_c": dryer.mcu_temp_c,
+            "left": self._dryer_zone_status(
+                dryer.left, queries.get(box_protocol.DRY_SIDE_LEFT)),
+            "right": self._dryer_zone_status(
+                dryer.right, queries.get(box_protocol.DRY_SIDE_RIGHT)),
+        }
+
     def _boxes_status(self):
         """Per-CFS readings from the last poll, keyed by RS-485 address."""
         if self.box_replies is None:
@@ -1087,6 +1165,8 @@ class Box:
             boxes.append({
                 "address": address,
                 "online": online,
+                "device_type": box_protocol.device_type_name(
+                    self.box_types.get(address)),
                 "slots": [self._global_slot(address, local)
                           for local in range(SLOTS_PER_BOX)],
                 "temp_c": reply.temp_c if reply else None,
@@ -1096,6 +1176,7 @@ class Box:
                 "state": box_protocol.state_name(state_code),
                 "state_code": state_code,
                 "fault": self._fault_status(address),
+                "dryer": self._dryer_status(address, reply),
             })
         return boxes
 
@@ -1291,7 +1372,9 @@ class Box:
         runtime.pop("hotend_feed_pending", None)
         self.store.save()
 
-    def mark_hotend_feed_pending(self, slot):
+    def mark_hotend_feed_pending(self, slot, fed_mm=0.0):
+        """fed_mm: how much of that feed the load itself already did."""
+        self.hotend_fed_mm = fed_mm
         self.store.set_setting(
             "hotend_feed_pending", self._runtime_slot_key(slot))
 
@@ -1719,21 +1802,213 @@ class Box:
                         "%s ran out; the CFS holds none of its filament"
                         % self.slot_label(live.loaded_slot))
                 if self.is_physical_slot(live.loaded_slot):
-                    driver, address, _local = self._driver_for_slot(live.loaded_slot)
+                    driver, address, local = self._driver_for_slot(live.loaded_slot)
                 else:
                     if not self.drivers:
                         raise BoxError("No CFS box is online")
                     address = min(self.drivers)
                     driver = self.drivers[address]
+                    local = None
+                    if self._is_cfs2(address):
+                        raise BoxError("No CFS slot is loaded")
                 self._set_tracking(
                     driver, address, None, "disable CFS tracking")
                 self._require_reply(
-                    driver.unload_buffer(timeout=BUFFER_RETRACT_TIMEOUT),
+                    driver.unload_buffer(local, timeout=BUFFER_RETRACT_TIMEOUT),
                     "buffer retract")
         except Exception as exc:
             raise gcmd.error(
                 "[BOX]: " + box_protocol.format_failed("Buffer retract", exc))
         self._info(gcmd, "Box %d buffer retract complete" % address)
+
+    @staticmethod
+    def _dry_choice(gcmd, name, choices, default):
+        value = gcmd.get(name, default).strip().upper()
+        if value not in choices:
+            raise BoxError("%s must be %s" % (name, " or ".join(choices)))
+        return choices[value]
+
+    def _cfs2_addresses(self, requested_box=None, require_single=True):
+        if requested_box is not None:
+            if requested_box not in self.drivers or not self._box_online(requested_box):
+                raise BoxError("Box %d is not online" % requested_box)
+            if not self._is_cfs2(requested_box):
+                raise BoxError("Box %d does not have a dryer" % requested_box)
+            return [requested_box]
+        cfs2 = [
+            addr for addr in sorted(self.drivers)
+            if self._box_online(addr) and self._is_cfs2(addr)
+        ]
+        if not cfs2:
+            raise BoxError("No CFS 2 box is online")
+        if require_single and len(cfs2) > 1:
+            raise BoxError(
+                "Multiple CFS 2 boxes are online (%s); specify BOX="
+                % ",".join(str(addr) for addr in cfs2))
+        return cfs2
+
+    def _refresh_dryer_box(self, address, driver):
+        queries = dict(self.box_dryer.get(address) or {})
+        for side in (box_protocol.DRY_SIDE_LEFT, box_protocol.DRY_SIDE_RIGHT):
+            try:
+                reply = driver.query_dry_mode(side, timeout=0.5)
+            except Exception as exc:
+                _klog("box %d dryer query side=%d failed: %s", address, side,
+                      exc, level=logging.warning)
+                continue
+            if reply is not None and reply.status == box_protocol.STATUS_OK:
+                queries[side] = reply
+        self.box_dryer[address] = queries
+
+    def _refresh_dryer_states(self):
+        for address, driver in sorted(self.drivers.items()):
+            if self._box_online(address) and self._is_cfs2(address):
+                self._refresh_dryer_box(address, driver)
+
+    def _observe_dryer_faults(self, address, reply):
+        dryer = reply.dryer
+        if dryer is None:
+            return
+        current = (dryer.left.fault_mask, dryer.right.fault_mask)
+        previous = self.dryer_faults_logged.get(address, (0, 0))
+        self.dryer_faults_logged[address] = current
+        for name, mask, prev_mask in (
+                ("left", current[0], previous[0]),
+                ("right", current[1], previous[1])):
+            new_bits = mask & ~prev_mask
+            if new_bits:
+                names = ", ".join(box_protocol.dryer_fault_names(new_bits))
+                self._warn("Box %d %s dryer fault: %s" % (address, name, names))
+
+    def _parse_dry_humidity(self, gcmd):
+        value = gcmd.get_int("HUMIDITY", None)
+        low, high = box_protocol.DRY_HUMIDITY_MIN, box_protocol.DRY_HUMIDITY_MAX
+        if value not in (None, 0) and not low <= value <= high:
+            raise BoxError(
+                "HUMIDITY must be 0 (default 35%%) or %d..%d" % (low, high))
+        return value
+
+    def _update_dryer(self, address, driver, side_mask, temp_c, humidity_pct):
+        """Change the targets of the running chambers in side_mask.
+
+        An update also restarts a stopped chamber for the time its last run
+        had left, with its mode still off, so it goes only to running ones.
+        """
+        updated = 0
+        for side in (box_protocol.DRY_SIDE_LEFT, box_protocol.DRY_SIDE_RIGHT):
+            if not side_mask & side:
+                continue
+            current = self._require_reply(
+                driver.query_dry_mode(side, timeout=0.5), "dryer query")
+            if current.mode == box_protocol.DRY_MODE_OFF:
+                continue
+            self._require_reply(
+                driver.set_dry_mode(
+                    side, box_protocol.DRY_MODE_UPDATE,
+                    current.target_temp_c if temp_c is None else temp_c,
+                    current.target_humidity_pct if humidity_pct is None
+                    else humidity_pct, timeout=2.0),
+                "update dryer")
+            updated |= side
+        if not updated:
+            raise BoxError(
+                "Box %d dryer is not running; start it with MODE=DRY or "
+                "MODE=DEHUMIDIFY" % address)
+        return updated
+
+    def _start_dryer(self, address, driver, side_mask, mode, temp_c,
+                     humidity_pct, minutes):
+        state = self._query_box_snapshot(address, driver, False)
+        dryer = None if state in (None, _DRAINING) else state.dryer
+        if dryer is not None and not dryer.ac_connected:
+            raise BoxError("Box %d dryer AC power is not connected" % address)
+        # Only a stop clears a latched fault, and one still set turns off the
+        # check that raised it.
+        self._require_reply(
+            driver.set_dry_mode(
+                side_mask, box_protocol.DRY_MODE_OFF, timeout=2.0),
+            "clear dryer faults")
+        self._require_reply(
+            driver.set_dry_mode(
+                side_mask, mode, temp_c, humidity_pct, minutes, timeout=2.0),
+            "start dryer")
+
+    def cmd_dry(self, gcmd):
+        mode = self._dry_choice(gcmd, "MODE", DRY_MODES, "DRY")
+        requested_box = gcmd.get_int("BOX", None, minval=1, maxval=MAX_ADDRESSES)
+        side_mask = self._dry_choice(gcmd, "SIDE", DRY_SIDES, "BOTH")
+        update = mode == box_protocol.DRY_MODE_UPDATE
+        temp_c = gcmd.get_int(
+            "TEMP", None if update else 55,
+            minval=box_protocol.DRY_TEMP_MIN, maxval=box_protocol.DRY_TEMP_MAX)
+        humidity_pct = self._parse_dry_humidity(gcmd)
+        if mode == box_protocol.DRY_MODE_DEHUMIDIFY:
+            minutes = gcmd.get_int(
+                "TIME", 60, minval=box_protocol.DRY_DEHUMIDIFY_TIME_MIN,
+                maxval=box_protocol.DRY_TIME_MAX)
+        elif not update:
+            minutes = gcmd.get_int(
+                "TIME", 240, minval=1, maxval=box_protocol.DRY_TIME_MAX)
+        address = self._cfs2_addresses(requested_box)[0]
+        driver = self.drivers[address]
+        if update:
+            side_mask = self._update_dryer(
+                address, driver, side_mask, temp_c, humidity_pct)
+            action = "updated"
+        else:
+            self._start_dryer(address, driver, side_mask, mode, temp_c,
+                              humidity_pct or 0, minutes)
+            action = "%s: %dC for %d min" % (
+                box_protocol.dryer_mode_name(mode), temp_c, minutes)
+        self._refresh_dryer_box(address, driver)
+        self._info(gcmd, "Box %d dryer (%s) %s" % (address, {
+            box_protocol.DRY_SIDE_LEFT: "left",
+            box_protocol.DRY_SIDE_RIGHT: "right",
+            box_protocol.DRY_SIDE_BOTH: "both chambers",
+        }[side_mask], action))
+
+    def cmd_dry_stop(self, gcmd):
+        requested_box = gcmd.get_int("BOX", None, minval=1, maxval=MAX_ADDRESSES)
+        side_mask = self._dry_choice(gcmd, "SIDE", DRY_SIDES, "BOTH")
+        addresses = self._cfs2_addresses(requested_box, require_single=False)
+        for address in addresses:
+            driver = self.drivers[address]
+            self._require_reply(
+                driver.set_dry_mode(
+                    side_mask, box_protocol.DRY_MODE_OFF, timeout=2.0),
+                "stop dryer")
+            self._refresh_dryer_box(address, driver)
+        self._info(
+            gcmd, "Stopped dryer on Box %s"
+            % ", ".join(str(addr) for addr in addresses))
+
+    def cmd_dry_status(self, gcmd):
+        requested_box = gcmd.get_int("BOX", None, minval=1, maxval=MAX_ADDRESSES)
+        addresses = self._cfs2_addresses(requested_box, require_single=False)
+        for address in addresses:
+            driver = self.drivers[address]
+            reply = self._query_box_snapshot(address, driver, False)
+            self._refresh_dryer_box(address, driver)
+            status = self._dryer_status(
+                address, None if reply is _DRAINING else reply)
+            if status is None:
+                self._info(gcmd, "Box %d: dryer status unavailable" % address)
+                continue
+            self._info(
+                gcmd, "Box %d dryer: ac=%s mcu=%dC"
+                % (address, "on" if status["ac_connected"] else "off",
+                   status["mcu_temp_c"]))
+            for name in ("left", "right"):
+                z = status[name]
+                fault_text = (
+                    " faults=%s" % ",".join(z["faults"]) if z["faults"] else "")
+                self._info(
+                    gcmd,
+                    "  %s: mode=%s temp=%sC hum=%s%% target=%sC/%s%% time=%smin fan=%s%s"
+                    % (name, z["mode"], z["temp_c"], z["humidity_pct"],
+                       z["target_temp_c"], z["target_humidity_pct"],
+                       z["minutes"], "on" if z["exhaust_fan"] else "off",
+                       fault_text))
 
     def cmd_cut(self, gcmd):
         try:
@@ -2320,21 +2595,47 @@ class Box:
         self._mirror_rfid_remaining(address, self.drivers[address], 1 << local)
         return "record"
 
+    def _force_cfs2_rfid(self, address, driver, selected):
+        """Read one slot per command: its time limit covers the whole command.
+
+        A failed read leaves a CFS 2 idle and able to load, so it is no fault.
+        Returns the slots that were read; a failed one can still hold the
+        previous spool's record.
+        """
+        read = []
+        self._set_tracking(driver, address, None, "RFID read")
+        for local in selected:
+            reply = driver.force_rfid_read(1 << local)
+            if reply is None or reply.status != box_protocol.STATUS_OK:
+                self._warn("%s RFID read failed: %s" % (
+                    self.slot_label(self._global_slot(address, local)),
+                    box_protocol.status_text(
+                        None if reply is None else reply.status)[0]))
+            else:
+                read.append(local)
+        return tuple(read)
+
     def _force_rfid_results(self, address, driver, mask, reason):
         selected = tuple(
             local for local in range(SLOTS_PER_BOX) if mask & (1 << local))
-        tools = tuple(self._global_slot(address, local) for local in selected)
         self._info(
             self.gcode, "Reading RFID for Box %d slot %s (%s)" % (
                 address, ", ".join(str(local + 1) for local in selected), reason))
-        self._require_reply(
-            driver.force_rfid_read(mask),
-            "box %d forced RFID read" % address)
+        if self._is_cfs2(address):
+            selected = self._force_cfs2_rfid(address, driver, selected)
+            if not selected:
+                return set()
+            mask = sum(1 << local for local in selected)
+        else:
+            self._require_reply(
+                driver.force_rfid_read(mask),
+                "box %d forced RFID read" % address)
         after = self._require_reply(
             driver.query_rfid_records(mask, timeout=0.5),
             "box %d post-RFID query" % address)
         applied = set()
-        for local, slot in zip(selected, tools):
+        for local in selected:
+            slot = self._global_slot(address, local)
             name = box_protocol.RFID_SLOT_NAMES[local]
             record = after.records.get(name, "").strip("\x00")
             fields = after.fields.get(name)
@@ -2531,10 +2832,11 @@ class Box:
         self._info(gcmd, "change=%s" % self.change_engine.debug_status())
         self._info(gcmd, "clog=%s" % self._clog_status())
         for address, driver in sorted(self.drivers.items()):
-            self._info(gcmd, "--- Box %d (slot indices %d-%d) ---" % (
-                address, self._global_slot(address, 0),
+            self._info(gcmd, "--- Box %d (%sslot indices %d-%d) ---" % (
+                address, "CFS 2, " if self._is_cfs2(address) else "",
+                self._global_slot(address, 0),
                 self._global_slot(address, 3)))
-            queries = (
+            queries = [
                 ("slots", driver.query_slot_mask),
                 ("hub", driver.query_hub_mask),
                 ("buffer", driver.query_buffer),
@@ -2542,7 +2844,17 @@ class Box:
                 ("state", driver.query_box_state),
                 ("rfid", driver.query_rfid_records),
                 ("remaining", driver.query_rfid_remaining),
-            )
+            ]
+            if self._is_cfs2(address):
+                queries.append(("version", driver.query_version))
+                queries.append((
+                    "dry_left",
+                    lambda timeout=0.5, d=driver: d.query_dry_mode(
+                        box_protocol.DRY_SIDE_LEFT, timeout=timeout)))
+                queries.append((
+                    "dry_right",
+                    lambda timeout=0.5, d=driver: d.query_dry_mode(
+                        box_protocol.DRY_SIDE_RIGHT, timeout=timeout)))
             for label, query in queries:
                 try:
                     reply = query(timeout=0.5)
@@ -2557,6 +2869,23 @@ class Box:
                             box_protocol.status_name(reply.status),
                             box_protocol.state_name(reply.box_state),
                             reply.temp_c, reply.humidity_pct)
+                        if reply.dryer is not None:
+                            d = reply.dryer
+                            detail += (
+                                " ac=%d mcu=%dC L=(%dC,%d%%,f=0x%02x,fan=%d)"
+                                " R=(%dC,%d%%,f=0x%02x,fan=%d)" % (
+                                    d.ac_connected, d.mcu_temp_c,
+                                    d.left.temp_c, d.left.humidity_pct,
+                                    d.left.fault_mask, d.left.exhaust_fan,
+                                    d.right.temp_c, d.right.humidity_pct,
+                                    d.right.fault_mask, d.right.exhaust_fan))
+                    elif label in ("dry_left", "dry_right"):
+                        detail = (
+                            "status=%s mode=%s target=%sC/%s%% time=%smin" % (
+                                box_protocol.status_name(reply.status),
+                                box_protocol.dryer_mode_name(reply.mode),
+                                reply.target_temp_c,
+                                reply.target_humidity_pct, reply.minutes))
                     elif label == "rfid":
                         detail = "status=%s records=%s" % (
                             box_protocol.status_name(reply.status), reply.records)
@@ -3146,8 +3475,17 @@ class Box:
         self._clear_runout_state()
 
     def _set_tracking(self, driver, address, local, context):
-        reply = self._require_reply(
-            driver.set_tracking(local, timeout=1.0), context)
+        reply = driver.set_tracking(local, timeout=1.0)
+        # Unlike a CFS 1, a CFS 2 in an error state refuses tracking until the
+        # error is cleared.
+        if (local is not None and self._is_cfs2(address) and reply is not None
+                and reply.status == box_protocol.STATUS_BUSY
+                and reply.payload == bytes((box_protocol.BOX_STATE_ERROR,))):
+            self._require_reply(
+                driver.set_tracking(None, timeout=1.0),
+                "clear CFS error before %s" % context)
+            reply = driver.set_tracking(local, timeout=1.0)
+        reply = self._require_reply(reply, context)
         # The CFS cleared its error, so a detailed message is stale now.
         self.fault_messages.pop(address, None)
         if local is None:
@@ -3165,6 +3503,38 @@ class Box:
         self.path_owner = None
         self._forget_tail()
 
+    def cfs2_tail_past_hub(self, slot):
+        """True for a tail only the extruder can still move, on a CFS 2.
+
+        A CFS 1 keeps reporting that it prints then; a CFS 2 goes idle.
+        """
+        address, _local = self._address_slot(slot)
+        return (self._is_cfs2(address) and self.tail_slot == slot
+                and not self.real_lanes.get(address, 0))
+
+    def _stop_cfs2_refill(self, replies):
+        """Idle a CFS 2 once its spool's end has passed the hub.
+
+        It goes idle by itself but still answers an empty buffer, so it would
+        feed a refilled slot in behind the tail. After a Klipper restart the
+        tail has no tracking owner.
+        """
+        slot = self.tail_slot
+        owner = self.tracking_owner
+        if slot is None or (owner is not None and owner.slot != slot):
+            return
+        address, _local = self._address_slot(slot)
+        reply = replies.get(address)
+        if (not self._is_cfs2(address) or reply is None
+                or reply.downstream_mask is None
+                or self.real_lanes.get(address, 0)):
+            return
+        self._release_box(address)
+        if reply.status == box_protocol.STATUS_RUNOUT:
+            # Reported already; the release started a new tracking epoch.
+            self.fault_episodes[address] = self._fault_key(
+                reply.status, "runout")
+
     def _reconcile_tracking_owner(self, replies):
         candidates = []
         for address, reply in replies.items():
@@ -3175,6 +3545,7 @@ class Box:
             if local >= 0:
                 candidates.append((address, self._global_slot(address, local)))
 
+        self._stop_cfs2_refill(replies)
         owner = self.tracking_owner
         if owner is not None:
             reply = replies.get(owner.address)
@@ -3348,6 +3719,7 @@ class Box:
                 loaded_mask |= mask << ((address - 1) * SLOTS_PER_BOX)
             for address, reply in replies.items():
                 self._observe_fault(address, reply)
+                self._observe_dryer_faults(address, reply)
         else:
             for address, mask in lanes.items():
                 loaded = self._global_slot(address, mask.bit_length() - 1)
@@ -3360,6 +3732,7 @@ class Box:
             self._reconcile_tracking_owner(replies)
             for address, reply in replies.items():
                 self._observe_fault(address, reply)
+                self._observe_dryer_faults(address, reply)
             if (detected and self.runout_active
                     and self.path_owner is not None
                     and self.path_owner == self.runout_origin):
@@ -3568,13 +3941,45 @@ class Box:
             self._contained("snapped watch", self._watch_snapped, snap)
             if snap.filament_detected and self.tail_slot is not None:
                 self._contained("tail budget", self._poll_tail, snap)
+        self._contained("preload hold", self._sync_preload_hold, snap)
         self._contained("clog check", self._poll_clog, eventtime, snap)
+        if eventtime - self.last_dryer_refresh >= DRYER_POLL:
+            self.last_dryer_refresh = eventtime
+            self._contained("dryer refresh", self._refresh_dryer_states)
         if eventtime - self.last_rfid_refresh >= RFID_REFRESH:
             self.last_rfid_refresh = eventtime
             self._contained("rfid refresh", self._refresh_rfid_remaining)
         if eventtime - self.last_reconnect >= RECONNECT_INTERVAL:
             self._contained("reconnect", self._reconnect_lost_boxes, eventtime)
         return eventtime + (ACTIVE_POLL if self.snapshot.tracking else IDLE_POLL)
+
+    def _hold_preload(self, address, hold):
+        if self._is_cfs2(address) and self.preload_held.get(address) != hold:
+            # Unknown until it answers: the CFS may act on it all the same.
+            self.preload_held.pop(address, None)
+            self._require_reply(
+                self.drivers[address].set_preload_hold(hold, timeout=1.0),
+                "preload hold")
+            self.preload_held[address] = hold
+
+    def _sync_preload_hold(self, snap):
+        """Hold back tag reads on a CFS 2 while the path is in use.
+
+        It reads an inserted spool as soon as it is idle, pushing over a
+        meter into the path, where a tail or another box's filament may be.
+        Without tag reads it only grabs the filament, which is safe.
+        """
+        cfs2 = [address for address in sorted(self.drivers)
+                if self._is_cfs2(address) and self._box_online(address)]
+        if not cfs2:
+            return
+        stats = self.printer.lookup_object("print_stats")
+        hold = (self.change_engine.running_operation() is not None
+                or (self.rfid_insert_reading_enabled
+                    and (snap.loaded_slot != -1
+                         or stats.state in ("printing", "paused"))))
+        for address in cfs2:
+            self._hold_preload(address, hold)
 
     def _poll_clog(self, eventtime, snap):
         if self.clog_detection and snap.tracking and not self.runout_active:
@@ -3705,6 +4110,7 @@ class Box:
         self.crc_errors.pop(address, None)
         self.crc_warned.discard(address)
         self.reconnect_noted.clear()
+        self.preload_held.pop(address, None)
         self._clear_tracking_owner(address)
         # The CFS restarted with its default reader policy and no RFID
         # records, so tag reads and Spoolman lookups under way are stale.
@@ -3781,13 +4187,14 @@ class Box:
             self.fault_episodes[address] = key
             return
 
-        if (status == box_protocol.STATUS_BUFFER_REFILL_STALLED
+        if (self._refill_fault_in_runout(address, status)
                 and self.runout_key is not None
                 and self.runout_key[0] == address):
             key = self._fault_key(status, "runout")
             is_new = self.fault_episodes.get(address) != key
             if is_new:
-                _klog("box %d BUFFER_REFILL_STALLED during runout", address)
+                _klog("box %d %s during runout", address,
+                      box_protocol.status_name(status))
             self.fault_episodes[address] = key
             return
 
@@ -3811,6 +4218,12 @@ class Box:
             if self.change_engine.resume_recovery is not None:
                 detail = self.change_engine.recovery_notice()
             self._warn(detail)
+
+    def _refill_fault_in_runout(self, address, status):
+        """Refill faults a tail can cause: the extruder still pulls it."""
+        return (status == box_protocol.STATUS_BUFFER_REFILL_STALLED
+                or (status == box_protocol.STATUS_BUFFER_REFILL_NO_MOTION
+                    and self._is_cfs2(address)))
 
     def _report_runout(self, slot):
         message = "%s ran out." % self.slot_label(slot)
@@ -3934,8 +4347,12 @@ class Box:
             # A tail's runout may still be deferred; this load replaces it.
             if self.runout_defer_active:
                 self.cancel_runout_defer()
+            cfs2 = self._is_cfs2(address)
             if (live.loaded_slot == slot and live.filament_detected
-                    and self._fatal_episode(address, live.status_code)):
+                    and (self._fatal_episode(address, live.status_code)
+                         # A CFS 2 load that stopped before the gears took it.
+                         or (cfs2 and not live.tracking
+                             and self.hotend_feed_pending(slot)))):
                 return self._recover_loaded_path(
                     slot, driver, address, local, fault_generation)
             if live.loaded_slot == slot and live.filament_detected:
@@ -3947,6 +4364,13 @@ class Box:
             self._set_tracking(
                 driver, address, None, "disable CFS tracking")
             self.check_operation_abort(fault_generation)
+            # Reading a new spool's tag, any CFS 2 can push into the path.
+            for other, other_driver in sorted(self.drivers.items()):
+                if self._is_cfs2(other) and self._box_online(other):
+                    self._contained(
+                        "preload hold", self._hold_preload, other, True)
+                    self._wait_for_preload(
+                        other, other_driver, fault_generation)
             slots = self._require_reply(
                 self._query_presence(address, driver), "slot-presence query")
             self.check_operation_abort(fault_generation)
@@ -4001,7 +4425,9 @@ class Box:
                         break
 
                     stage5 = load_driver.load_stage(local, 5, timeout=1.0)
-                    if stage5 is None:
+                    if stage5 is None or (
+                            cfs2 and stage5.status
+                            == box_protocol.STATUS_BAD_CRC):
                         self.reactor.pause(
                             self.reactor.monotonic() + STAGE5_POLL)
                         continue
@@ -4011,6 +4437,8 @@ class Box:
                     if stage5.status == box_protocol.STATUS_ODOMETER_STALLED:
                         detected, error = self.get_filament_sensor_state()
                         if not error and detected:
+                            if cfs2:
+                                self._clear_cfs2_stall(load_driver)
                             sensor_confirmed = True
                             break
                         if (not stall_retried
@@ -4019,6 +4447,8 @@ class Box:
                             stall_retried = True
                             clean_load = False
                             self.check_operation_abort(fault_generation)
+                            if cfs2:
+                                self._clear_cfs2_stall(load_driver)
                             stage4 = load_driver.load_stage(
                                 local, 4, timeout=1.0)
                             if stage4 is not None and stage4.status != 0x00:
@@ -4046,28 +4476,39 @@ class Box:
                 if not sensor_confirmed:
                     try:
                         timeout_reply = load_driver.load_stage(
-                            local, 6, timeout=5.0)
+                            local, 6, timeout=self._stage6_timeout(address))
                         self._record_command_fault(
                             timeout_reply, "load timeout stop")
                     finally:
                         raise BoxError(
                             "Load timed out before printhead sensor arrival")
 
+                if cfs2:
+                    # From here a retry finds it loaded and only seats it.
+                    self.mark_hotend_feed_pending(slot)
                 self.check_operation_abort(fault_generation)
                 self._require_reply(
-                    load_driver.load_stage(local, 6, timeout=5.0),
+                    load_driver.load_stage(
+                        local, 6, timeout=self._stage6_timeout(address)),
                     "load stage 6")
                 self.check_operation_abort(fault_generation)
-            stage7 = driver.load_stage(local, 7, timeout=2.0)
-            if stage7 is None:
-                _klog("box %d did not respond to the final load nudge; "
-                      "printhead sensor was already confirmed", address,
-                      level=logging.warning)
-            elif stage7.status == box_protocol.STATUS_STAGE7_NO_MOTION:
-                _klog("box %d final load nudge moved under 1.5 mm; printhead "
-                      "sensor was already confirmed", address)
-            elif stage7.status != 0x00:
-                raise BoxError(box_protocol.status_detail(stage7.status))
+            fed_mm = 0.0
+            if cfs2:
+                self._check_cfs2_stage6(address, driver)
+                fed_mm = self._seat_cfs2(slot, driver, local, fault_generation)
+            else:
+                # Presses the filament into the extruder gears, so not moving
+                # is fine.
+                stage7 = driver.load_stage(local, 7, timeout=STAGE7_TIMEOUT)
+                if stage7 is None:
+                    _klog("box %d did not respond to the final load nudge; "
+                          "printhead sensor was already confirmed", address,
+                          level=logging.warning)
+                elif stage7.status == box_protocol.STATUS_STAGE7_NO_MOTION:
+                    _klog("box %d final load nudge moved under 1.5 mm; "
+                          "printhead sensor was already confirmed", address)
+                elif stage7.status != 0x00:
+                    raise BoxError(box_protocol.status_detail(stage7.status))
 
             self.check_operation_abort(fault_generation)
             self.activate_tracking(slot)
@@ -4078,7 +4519,7 @@ class Box:
                     "%s did not reach verified loaded state" % self.slot_label(slot))
             self.runout_active = False
             self.runout_origin = None
-            self.mark_hotend_feed_pending(slot)
+            self.mark_hotend_feed_pending(slot, fed_mm)
         fed = self._report_encoder_delta(driver, load_encoder_start, "fed")
         if fed is not None:
             self.change_engine.op_progress(
@@ -4087,14 +4528,101 @@ class Box:
             self._save_path_length(address, fed)
         return False
 
+    def _wait_for_preload(self, address, driver, fault_generation):
+        deadline = self.reactor.monotonic() + CFS2_PRELOAD_WAIT
+        told = False
+        while self.reactor.monotonic() < deadline:
+            state = self._query_box_snapshot(address, driver, False)
+            if state is not _DRAINING and (
+                    state is None
+                    or state.box_state != box_protocol.BOX_STATE_PRELOAD):
+                return
+            if not told:
+                told = True
+                self._info(self.gcode, "Box %d is still taking in a spool; "
+                           "loading when it is done" % address)
+            self.reactor.pause(self.reactor.monotonic() + 1.0)
+            self.check_operation_abort(fault_generation)
+
+    def _stage6_timeout(self, address):
+        return CFS2_STAGE_TIMEOUT if self._is_cfs2(address) else STAGE6_TIMEOUT
+
+    def _clear_cfs2_stall(self, driver):
+        """The error a stalled stage 4 latched outlives the next stage."""
+        self._require_reply(
+            driver.set_tracking(None, timeout=1.0), "clear CFS load error")
+
+    def _check_cfs2_stage6(self, address, driver):
+        """A CFS 2 answers stage 6 with OK even when it failed; the failure
+        shows only in its state."""
+        state = self._query_box_snapshot(address, driver, False)
+        if (state not in (None, _DRAINING)
+                and state.box_state == box_protocol.BOX_STATE_ERROR):
+            self._require_reply(state, "load stage 6")
+
+    def _seat_cfs2(self, slot, driver, local, fault_generation):
+        """Push the filament into the turning extruder gears until they take
+        it; returns how far they pulled it.
+
+        Against still gears a CFS 2 would press for 5 s or more. The buffer
+        starts full, so once it is not, the gears are pulling.
+        """
+        toolhead = self.printer.lookup_object("toolhead")
+        for attempt in range(CFS2_SEAT_ROUNDS):
+            if not self._wait_to_extrude(fault_generation):
+                self._warn("Nozzle is cold, so the filament wasn't pushed "
+                           "into the extruder gears.")
+                return 0.0
+            self._move_extruder(CFS2_SEAT_MM, CFS2_SEAT_FEED)
+            self.reactor.pause(self.reactor.monotonic() + 1.0)
+            started = self.reactor.monotonic()
+            stage7 = driver.load_stage(local, 7, timeout=CFS2_STAGE_TIMEOUT)
+            pushed = self.reactor.monotonic() - started
+            toolhead.wait_moves()
+            self.reactor.pause(self.reactor.monotonic() + 0.5)
+            self.check_operation_abort(fault_generation)
+            if stage7 is not None and stage7.status != box_protocol.STATUS_OK:
+                raise BoxError(box_protocol.status_detail(stage7.status))
+            reply = driver.query_buffer()
+            buffer = None if reply is None else reply.value
+            _klog("%s seating push %d: %.1f s%s, buffer %s",
+                  self.slot_label(slot), attempt + 1, pushed,
+                  " with no reply" if stage7 is None else "",
+                  box_protocol.buffer_state_name(buffer))
+            if buffer not in (None, box_protocol.BUFFER_FULL):
+                return CFS2_SEAT_MM
+        raise BoxError("The extruder didn't grab the filament from %s"
+                       % self.slot_label(slot))
+
+    def _wait_to_extrude(self, fault_generation):
+        """Wait for a heating nozzle; False when it is cold and staying so."""
+        heater = self.printer.lookup_object("extruder").get_heater()
+
+        def heating(eventtime):
+            self.check_operation_abort(fault_generation)
+            return (not heater.can_extrude and heater.get_temp(eventtime)[1]
+                    >= heater.min_extrude_temp)
+
+        if heating(self.reactor.monotonic()):
+            self._info(self.gcode, "Waiting for extruder >=%dC"
+                       % heater.min_extrude_temp)
+            self.printer.wait_while(heating, interval=0.25)
+        return heater.can_extrude
+
     def _recover_loaded_path(
             self, slot, driver, address, local, fault_generation):
         self._set_tracking(
             driver, address, None, "disable CFS tracking for recovery")
         self.check_operation_abort(fault_generation)
         self._require_reply(
-            driver.load_stage(local, 6, timeout=5.0),
+            driver.load_stage(
+                local, 6, timeout=self._stage6_timeout(address)),
             "loaded-path recovery buffer validation")
+        if self._is_cfs2(address):
+            self._check_cfs2_stage6(address, driver)
+            if self.hotend_feed_pending(slot):
+                self.mark_hotend_feed_pending(slot, self._seat_cfs2(
+                    slot, driver, local, fault_generation))
         self.check_operation_abort(fault_generation)
         self.activate_tracking(slot)
         final = self._wait_for_state(
@@ -4108,27 +4636,30 @@ class Box:
         return True
 
     def _retract_extruder(self, distance):
+        self._move_extruder(-distance, self.retract_velocity)
+
+    def _move_extruder(self, distance, feedrate):
         self.gcode.run_script_from_command(
-            "SAVE_GCODE_STATE NAME=_box_unload_retract")
+            "SAVE_GCODE_STATE NAME=_box_extruder_move")
         try:
             self.gcode.run_script_from_command("M83")
             self.gcode.run_script_from_command(
-                "G1 E-%.0f F%.0f" % (distance, self.retract_velocity))
+                "G1 E%.0f F%.0f" % (distance, feedrate))
         finally:
             self.gcode.run_script_from_command(
-                "RESTORE_GCODE_STATE NAME=_box_unload_retract MOVE=0")
+                "RESTORE_GCODE_STATE NAME=_box_extruder_move MOVE=0")
 
-    def _back_out_of_gears(self, driver, fault_generation):
+    def _back_out_of_gears(self, driver, local, fault_generation):
         """Retract until the CFS odometer shows the filament stopped following."""
         toolhead = self.printer.lookup_object("toolhead")
-        self._buffer_retract(driver, "before extruder retract")
+        self._buffer_retract(driver, local, "before extruder retract")
         previous = self._encoder(driver)
         for attempt in range(UNLOAD_PASSES):
             self.check_operation_abort(fault_generation)
             self._retract_extruder(UNLOAD_RETRACT_MM)
             toolhead.wait_moves()
             self.check_operation_abort(fault_generation)
-            self._buffer_retract(driver, "after extruder retract")
+            self._buffer_retract(driver, local, "after extruder retract")
             current = self._encoder(driver)
             moved = (None if previous is None or current is None
                      else abs(current - previous))
@@ -4181,6 +4712,9 @@ class Box:
             self._set_tracking(
                 driver, address, None, "disable CFS tracking")
             self.check_operation_abort(fault_generation)
+            # The hub clears at the end, which would start a queued preload
+            # just before the next load.
+            self._contained("preload hold", self._hold_preload, address, True)
             unload_encoder_start = self._optional_encoder(driver)
             self._require_reply(
                 self._query_presence(address, driver), "unload slot query")
@@ -4190,7 +4724,7 @@ class Box:
             if in_printhead and self._extruder_can_move():
                 # Until the unload finishes, a RESUME has to refill the hotend.
                 self.mark_hotend_feed_pending(slot)
-                self._back_out_of_gears(driver, fault_generation)
+                self._back_out_of_gears(driver, local, fault_generation)
                 self.check_operation_abort(fault_generation)
             path_total = self.path_length(address)
             for attempt in range(2):
@@ -4219,13 +4753,26 @@ class Box:
                     motors = self._stalled_motors(address, driver)
                     stall_detail = box_protocol.motor_stall_detail(
                         address, motors)
-                if not stalled or attempt or not self._xy_homed():
+                if attempt or not self._xy_homed():
+                    break
+                if stalled:
+                    reason = "%s stalled" % (
+                        box_protocol.stalled_motor_names(address, motors)
+                        or "Box motor")
+                elif (self._is_cfs2(address) and path_reply is not None
+                        and path_reply.status
+                        == box_protocol.STATUS_UNLOAD_HUB_PE_TIMEOUT
+                        and not self._snapped_in_retract(
+                            address, driver, local)):
+                    # Late in a pull a CFS 2 stops its hub, and the slot's
+                    # feeder can slip. A new pull runs both. A CFS 1 reverses
+                    # again by itself before it reports this.
+                    reason = "The filament has not cleared the hub"
+                else:
                     break
                 self._info(
                     self.gcode,
-                    "%s stalled; moving the toolhead and trying again"
-                    % (box_protocol.stalled_motor_names(address, motors)
-                       or "Box motor"))
+                    "%s; moving the toolhead and trying again" % reason)
                 self.check_operation_abort(fault_generation)
                 self._set_tracking(
                     driver, address, None,
@@ -4284,7 +4831,7 @@ class Box:
         self.check_operation_abort(fault_generation)
         if not self.is_physical_slot(live.loaded_slot):
             raise BoxError("No physical CFS slot is loaded")
-        driver, address, _local = self._driver_for_slot(live.loaded_slot)
+        driver, address, local = self._driver_for_slot(live.loaded_slot)
         remaining = float(distance)
         with self._operation():
             self.gcode.run_script_from_command(
@@ -4295,7 +4842,7 @@ class Box:
                     driver, address, None, "disable CFS tracking")
                 while remaining > 0:
                     self.check_operation_abort(fault_generation)
-                    self._buffer_retract(driver, "cut retract")
+                    self._buffer_retract(driver, local, "cut retract")
                     amount = min(15.0, remaining)
                     self.gcode.run_script_from_command(
                         "G1 E-%.4f F%.0f" % (amount, self.retract_velocity))
@@ -4306,9 +4853,9 @@ class Box:
                 self.gcode.run_script_from_command(
                     "RESTORE_GCODE_STATE NAME=_box_retract_cut MOVE=0")
 
-    def _buffer_retract(self, driver, context):
+    def _buffer_retract(self, driver, local, context):
         self._require_reply(
-            driver.unload_buffer(timeout=BUFFER_RETRACT_TIMEOUT),
+            driver.unload_buffer(local, timeout=BUFFER_RETRACT_TIMEOUT),
             "buffer retract (%s)" % context)
 
     def ensure_print_mode(self, slot, fault_generation):
@@ -4331,8 +4878,9 @@ class Box:
                 return
             # An unpaused print ignores this fault too: the extruder pulls the
             # rest of the tail through on its own.
-            if (self.tail_slot == slot and live.status_code
-                    == box_protocol.STATUS_BUFFER_REFILL_STALLED):
+            if (self.tail_slot == slot
+                    and self._refill_fault_in_runout(
+                        address, live.status_code)):
                 return
             if (not live.filament_detected
                     or live.state_code != box_protocol.BOX_STATE_IDLE):

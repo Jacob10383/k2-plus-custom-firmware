@@ -23,6 +23,7 @@ Both cover the whole object, print mapping included.
 | 5 | Adds `runout.leftover_mm`. |
 | 6 | Adds `operation`, and the `FILAMENT_SNAPPED` and `PATH_CONFLICT` faults. `data_ready` no longer drops while the feeding box misses a reply. |
 | 7 | Adds `BOX_PURGE` and the `purge` operation. |
+| 8 | Adds CFS 2 support: `boxes[].device_type`, `boxes[].dryer`, `BOX_DRY`, `BOX_DRY_STOP`, and `BOX_DRY_STATUS`. |
 
 ## Clients
 
@@ -76,11 +77,13 @@ Each `boxes[]` entry:
 |---|---|
 | `address` | RS-485 address 1-4; `Box N` in labels |
 | `online` | `false` while the box is not answering |
+| `device_type` | Revision 8. `"cfs"`, `"cfs2"`, or `null` when unknown |
 | `slots` | Global slot numbers of this box |
-| `temp_c`, `humidity_pct` | Latest reading; `null` when offline |
+| `temp_c`, `humidity_pct` | Latest reading; `null` when offline (on CFS 2, the higher of its two chambers) |
 | `status`, `status_code` | Last reply status; `NO_RESPONSE`/`null` when offline |
 | `state`, `state_code` | Box state (`IDLE`, `PRINT`, ...) |
 | `fault` | `null`, or `{category, status, status_code, title, message}` |
+| `dryer` | Revision 8. `null` for CFS 1 or when offline; on CFS 2, `{ac_connected, mcu_temp_c, left, right}` (see [Dryer](#dryer)) |
 
 `boxes` is `[]` until the first poll. `fault.category` is `fatal` (the print
 pauses), `runout`, or `advisory` (the print continues). `title` is a short
@@ -198,6 +201,25 @@ Starting needs every mapped slot online and, except the external spool, loaded
 with filament. During a mapped print `print_mapping.map` holds the map, `T<n>`
 loads the slot mapped to tool `n`, and `BOX_SELECT_SLOT SLOT=` loads a slot
 directly. The map is cleared when the print ends, errors, or is cancelled.
+
+## Dryer
+
+Revision 8. Present on CFS 2 entries as `boxes[].dryer`: `{ac_connected, mcu_temp_c, left, right}`. Each chamber (`left` for slots 1–2, `right` for slots 3–4):
+
+| Field | Meaning |
+|---|---|
+| `mode`, `mode_code` | `"off"` (`0`), `"dry"` (`1`), `"dehumidify"` (`2`), or `null` before the first dryer query |
+| `temp_c`, `humidity_pct` | Chamber reading, or `null` during a `"sensor"` fault |
+| `target_temp_c`, `target_humidity_pct` | Active setpoint (`0` when off, `null` before the first query) |
+| `minutes` | Remaining minutes in `"dry"`, elapsed minutes in `"dehumidify"`, `0` when off |
+| `exhaust_fan` | Chamber backside exhaust fan running |
+| `faults`, `fault_mask` | Active fault names (`"ptc"`, `"fan"`, `"ntc"`, `"sensor"`, `"over_temp"`, `"temp_rise"`) and raw bitmask |
+
+| Command | Effect |
+|---|---|
+| `BOX_DRY [BOX=1..4] [SIDE=LEFT\|RIGHT\|BOTH] [MODE=DRY\|DEHUMIDIFY\|UPDATE] [TEMP=30..85] [HUMIDITY=20..60] [TIME=1..5760]` | Dry or dehumidify CFS 2 chambers. Defaults: both sides, `DRY`, 55 °C, 35% and 240 minutes (60 for `DEHUMIDIFY`, whose minimum is 10). `UPDATE` changes `TEMP` and `HUMIDITY` of chambers already running and leaves out `TIME`; it fails when none is. `BOX` is needed with more than one CFS 2. |
+| `BOX_DRY_STOP [BOX=1..4] [SIDE=LEFT\|RIGHT\|BOTH]` | Stop drying and dehumidifying and clear chamber faults; every CFS 2 without `BOX`. |
+| `BOX_DRY_STATUS [BOX=1..4]` | Print live dryer state for each selected CFS 2. |
 
 ## Legacy fields
 

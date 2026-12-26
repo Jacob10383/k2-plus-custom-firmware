@@ -1772,7 +1772,7 @@ class BoxChangeEngine:
             fault_generation = self.box.fault_generation
         self._check_abort(fault_generation)
         feed = (
-            self.hotend_feed_length
+            max(0.0, self.hotend_feed_length - self.box.hotend_fed_mm)
             if self.box.hotend_feed_pending(target) else 0.0)
         purge, purge_reason = (
             (purge_length, "BOX_PURGE") if purge_length is not None
@@ -1984,7 +1984,8 @@ class BoxChangeEngine:
         if target == self.box.external_slot:
             return live.loaded_slot == target and bool(live.filament_detected)
         return (live.loaded_slot == target and bool(live.filament_detected)
-                and bool(live.tracking))
+                and (bool(live.tracking)
+                     or self.box.cfs2_tail_past_hub(target)))
 
     def _commit_loaded_slot(self, slot):
         self.external_released = False

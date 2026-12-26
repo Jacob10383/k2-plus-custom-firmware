@@ -9,6 +9,7 @@ Errors reported by the CFS.
 | --- | --- | --- |
 | Communication errors | The box keeps receiving corrupted messages. Check its cable. | `BAD_CRC` (0x02) |
 | Filament didn't reach the hub | The box fed for 7 seconds but the hub never detected filament. Check for a tangled spool or filament caught before the hub. | `STAGE0_SENSOR_TIMEOUT` (0x05) |
+| Another slot is in the hub | Another slot still has filament at the hub. Unload or clear it before loading this slot. | `OTHER_SLOT_IN_HUB` (0x07) |
 | Slot is empty | The slot doesn't detect any filament. | `SLOT_EMPTY` (0x08) |
 | Filament isn't clearing the hub | The filament moved less than 20 mm in 2 seconds after reaching the hub. Check for a tangled spool or grinded filament. | `STAGE0_ODOMETER_TIMEOUT` (0x09) |
 | Feed timed out | The filament never reached the printhead. Check for resistance in the PTFE tube. | `FEED_TIMEOUT` (0x0A) |
@@ -21,6 +22,7 @@ Errors reported by the CFS.
 | Slot inlet already empty | The slot's sensor no longer detects filament, so the box couldn't pull it back. The filament may have broken between the slot and the hub. | `UNLOAD_INLET_CLEAR` (0x17) |
 | Box motor stalled | A box motor stalled for 10 seconds while pulling filament back. Check for a jam. | `UNLOAD_MOTOR_BLOCKED` (0x19) |
 | Retract timed out | The box pulled back for 40 seconds but the filament never cleared the hub. | `UNLOAD_ODOMETER_TIMEOUT` (0x1A) |
+| RFID scan timed out | The box did not finish scanning the spool in time. Try again. | `FORCED_PRELOAD_TIMEOUT` (0x23) |
 | Spool ran out | The box no longer detects filament in this slot. The spool is empty or the filament snapped. | `RUNOUT` (0x50) |
 | Buffer isn't refilling | The box keeps feeding but the buffer never fills back up. Check for a disconnected PTFE tube. | `BUFFER_REFILL_STALLED` (0x51) |
 | Buffer refill didn't move | The box tried to refill the buffer but the filament barely moved. Check for a tangled spool or obstruction between box and buffer. | `BUFFER_REFILL_NO_MOTION` (0x52) |

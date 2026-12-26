@@ -4,7 +4,7 @@
     "size": 73000
   },
   "extras": {
-    "manifest_sha256": "b8b36158d436843eeb9c126374d65900be24b354df1ac3f5224a751e3694101f",
+    "manifest_sha256": "74d6a22796f8cf8f7819118ec9e03618c36bfb5232c219206a8bc60c918ea1c9",
     "manifest_size": 3922
   },
   "format": "k2-release-index-v1",
@@ -12,7 +12,7 @@
     "sha256": "aa84bae30a21035a18f39fb1f86ffafba3f49212433f89f654e00349dc70bdca",
     "size": 16777216
   },
-  "release_date": "2026.12.25",
+  "release_date": "2026.12.26",
   "rootfs": {
     "sha256": "15fffb33fda476ec3388602dda2db99f35f6ecb80d006b39bff2e414c584dc85",
     "size": 105934848

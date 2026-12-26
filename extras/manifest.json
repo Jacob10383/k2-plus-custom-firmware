@@ -5,28 +5,28 @@
       "size": 22484
     },
     "box.py": {
-      "sha256": "b3858efa29cf883254d79005c33b28ac7dbc4a311a5f6ced7b85fd5f16cd213a",
-      "size": 192522
+      "sha256": "49be960069220cef1274b2ebb6890a295f0fef1c6ae100fa52f293ec36ea4407",
+      "size": 218980
     },
     "box_addr.py": {
-      "sha256": "cf0cb811d0d1a0a690e0955012e81d1e7cc08c6a7b5ce2a66fab38abdfb22ca8",
-      "size": 10059
+      "sha256": "f3c7691ae1c1f97f540fa481c4a66f1d8685d984830c5a83e0385c05bb76e7dd",
+      "size": 10376
     },
     "box_catalog.py": {
       "sha256": "0933c92ddee2068acf8364d7b00f29831fb898b1ab53489180d7d6a551a62faa",
       "size": 4588
     },
     "box_change.py": {
-      "sha256": "f9df1d4a3357f651857c562f61c43a17b80ec74eedec38b21471abdb08e76e85",
-      "size": 105387
+      "sha256": "0881df0ff5f0e8a7d74017cc69dd03530e300b0f0da7e3d033ae515a95713a6f",
+      "size": 105484
     },
     "box_gcode.py": {
       "sha256": "194937057c483406109303b2c7deffbd1cc72b09d4a9c8e89db2011f017433b7",
       "size": 4124
     },
     "box_protocol.py": {
-      "sha256": "5ec0960e4c0bbc4178351c8b2c4947c4c3ec4d4a3330df3f0a269e780d2e0379",
-      "size": 29217
+      "sha256": "f22f1b89e0e11db488ba0d09b67f5f7c4f2c01c00d16288c4e2cae185a8940cc",
+      "size": 36705
     },
     "calibration.py": {
       "sha256": "d4371935ba88137f185f867c32f2f493107057bc5930167b65004f41180b1f34",

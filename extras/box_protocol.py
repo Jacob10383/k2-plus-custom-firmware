@@ -30,13 +30,25 @@ CMD_SLOT_MASK = 0x08
 CMD_BOX_STATE = 0x0A
 CMD_RFID_CONTROL = 0x0D
 CMD_ENCODER = 0x0E
+CMD_PRELOAD_HOLD = 0x0F
 CMD_LOAD = 0x10
 CMD_UNLOAD = 0x11
+CMD_VERSION = 0x14
+CMD_DRY_SET = 0x18
+CMD_DRY_QUERY = 0x19
 
 AUTO_ASSIGN = 0xA0
 AUTO_DISCOVER = 0xA1
 AUTO_QUERY = 0xA2
 LOADER_TO_APP = 0x0B
+
+DEVICE_TYPE_CFS = 0x01
+DEVICE_TYPE_CFS2 = 0x0A
+CFS_DEVICE_TYPES = frozenset((DEVICE_TYPE_CFS, DEVICE_TYPE_CFS2))
+DEVICE_TYPE_NAMES = {
+    DEVICE_TYPE_CFS: "cfs",
+    DEVICE_TYPE_CFS2: "cfs2",
+}
 
 MODE_APP = 0
 MODE_LOADER = 1
@@ -47,6 +59,7 @@ STATUS_BAD_CRC = 0x02
 STATUS_BUSY = 0x03
 STATUS_STAGE0_SENSOR_TIMEOUT = 0x05
 STATUS_BUFFER_FILL_TIMEOUT = 0x06 #no callers
+STATUS_OTHER_SLOT_IN_HUB = 0x07
 STATUS_SLOT_EMPTY = 0x08
 STATUS_STAGE0_ODOMETER_TIMEOUT = 0x09
 STATUS_FEED_TIMEOUT = 0x0A
@@ -61,10 +74,47 @@ STATUS_UNLOAD_INLET_CLEAR = 0x17
 STATUS_UNLOAD_ALL_EMPTY = 0x18
 STATUS_UNLOAD_MOTOR_BLOCKED = 0x19
 STATUS_UNLOAD_ODOMETER_TIMEOUT = 0x1A
+STATUS_FORCED_PRELOAD_TIMEOUT = 0x23
 STATUS_SLOT_EVENT = 0x30
 STATUS_RUNOUT = 0x50
 STATUS_BUFFER_REFILL_STALLED = 0x51
 STATUS_BUFFER_REFILL_NO_MOTION = 0x52
+
+DRY_SIDE_LEFT = 0x01
+DRY_SIDE_RIGHT = 0x02
+DRY_SIDE_BOTH = 0x03
+
+DRY_MODE_OFF = 0
+DRY_MODE_DRY = 1
+DRY_MODE_DEHUMIDIFY = 2
+DRY_MODE_UPDATE = 3
+DRY_MODE_NAMES = {
+    DRY_MODE_OFF: "off",
+    DRY_MODE_DRY: "dry",
+    DRY_MODE_DEHUMIDIFY: "dehumidify",
+}
+
+DRY_TEMP_MIN = 30
+DRY_TEMP_MAX = 85
+DRY_HUMIDITY_MIN = 20
+DRY_HUMIDITY_MAX = 60
+DRY_TIME_MAX = 5760
+DRY_DEHUMIDIFY_TIME_MIN = 10
+
+DRY_FAULT_PTC = 0x01
+DRY_FAULT_FAN = 0x02
+DRY_FAULT_NTC = 0x04
+DRY_FAULT_SENSOR = 0x08
+DRY_FAULT_OVER_TEMP = 0x10
+DRY_FAULT_TEMP_RISE = 0x20
+DRY_FAULT_NAMES = (
+    (DRY_FAULT_PTC, "ptc"),
+    (DRY_FAULT_FAN, "fan"),
+    (DRY_FAULT_NTC, "ntc"),
+    (DRY_FAULT_SENSOR, "sensor"),
+    (DRY_FAULT_OVER_TEMP, "over_temp"),
+    (DRY_FAULT_TEMP_RISE, "temp_rise"),
+)
 
 BOX_STATE_IDLE = 0
 BOX_STATE_PRELOAD = 1
@@ -76,30 +126,35 @@ BOX_STATE_TEST = 5
 WIRE_ERROR_STATUSES = frozenset((STATUS_INVALID_PARAM, STATUS_BAD_CRC))
 QUERY_STATUSES = frozenset((STATUS_OK, STATUS_INVALID_PARAM, STATUS_BAD_CRC))
 COMMAND_STATUSES = QUERY_STATUSES | frozenset((STATUS_BUSY,))
+# CFS 2 appends 1-byte [box_state] on BUSY (0x03) replies; CFS 1 sends 0 bytes.
+COMMAND_STATUS_PAYLOAD_LENGTHS = {STATUS_BUSY: (0, 1)}
 LOAD_STAGE_STATUSES = {
     0: COMMAND_STATUSES | frozenset((
-        STATUS_STAGE0_SENSOR_TIMEOUT, STATUS_SLOT_EMPTY,
-        STATUS_STAGE0_ODOMETER_TIMEOUT, STATUS_UNLOAD_HUB_PE_TIMEOUT,
-        STATUS_UNLOAD_INLET_CLEAR, STATUS_UNLOAD_MOTOR_BLOCKED,
-        STATUS_UNLOAD_ODOMETER_TIMEOUT,
+        STATUS_STAGE0_SENSOR_TIMEOUT, STATUS_OTHER_SLOT_IN_HUB,
+        STATUS_SLOT_EMPTY, STATUS_STAGE0_ODOMETER_TIMEOUT,
+        STATUS_UNLOAD_HUB_PE_TIMEOUT, STATUS_UNLOAD_INLET_CLEAR,
+        STATUS_UNLOAD_MOTOR_BLOCKED, STATUS_UNLOAD_ODOMETER_TIMEOUT,
     )),
-    4: QUERY_STATUSES,
+    4: COMMAND_STATUSES,
     5: QUERY_STATUSES | frozenset((
         STATUS_FEED_TIMEOUT, STATUS_OVERTRAVEL, STATUS_ODOMETER_STALLED,
     )),
     6: QUERY_STATUSES | frozenset((
         STATUS_BUFFER_NOT_FULL, STATUS_BUFFER_FILL_TIMEOUT,
     )),
-    7: QUERY_STATUSES | frozenset((STATUS_STAGE7_NO_MOTION,)),
+    7: COMMAND_STATUSES | frozenset((STATUS_STAGE7_NO_MOTION,)),
 }
 LOAD_STAGE_PAYLOAD_LENGTHS = {
-    0: (1,), 4: (0,), 5: (4,), 6: (0,), 7: (0,),
+    0: (0, 1), 4: (0,), 5: (4,), 6: (0,), 7: (0,),
 }
 LOAD_STAGE_STATUS_PAYLOAD_LENGTHS = {
     0: {
         STATUS_INVALID_PARAM: (0, 1),
         STATUS_BAD_CRC: (0,),
+        STATUS_BUSY: (0, 1),
     },
+    4: COMMAND_STATUS_PAYLOAD_LENGTHS,
+    7: COMMAND_STATUS_PAYLOAD_LENGTHS,
 }
 UNLOAD_PHASE_STATUSES = {
     0: COMMAND_STATUSES | frozenset((
@@ -113,6 +168,10 @@ UNLOAD_PHASE_STATUSES = {
     )),
 }
 RFID_FORCE_STATUSES = UNLOAD_PHASE_STATUSES[1]
+CFS2_RFID_FORCE_STATUSES = RFID_FORCE_STATUSES | frozenset((
+    STATUS_STAGE0_SENSOR_TIMEOUT, STATUS_FEED_TIMEOUT,
+    STATUS_FORCED_PRELOAD_TIMEOUT,
+))
 
 RFID_SLOT_NAMES = ("A", "B", "C", "D")
 RFID_FALLBACK_RECORDS = frozenset(("", "busy", "none", "unknown"))
@@ -130,6 +189,7 @@ STATUS_NAMES = {
     STATUS_BUSY: "BUSY",
     STATUS_STAGE0_SENSOR_TIMEOUT: "STAGE0_SENSOR_TIMEOUT",
     STATUS_BUFFER_FILL_TIMEOUT: "BUFFER_FILL_TIMEOUT",
+    STATUS_OTHER_SLOT_IN_HUB: "OTHER_SLOT_IN_HUB",
     STATUS_SLOT_EMPTY: "SLOT_EMPTY",
     STATUS_STAGE0_ODOMETER_TIMEOUT: "STAGE0_ODOMETER_TIMEOUT",
     STATUS_FEED_TIMEOUT: "FEED_TIMEOUT",
@@ -144,6 +204,7 @@ STATUS_NAMES = {
     STATUS_UNLOAD_ALL_EMPTY: "UNLOAD_ALL_EMPTY",
     STATUS_UNLOAD_MOTOR_BLOCKED: "UNLOAD_MOTOR_BLOCKED",
     STATUS_UNLOAD_ODOMETER_TIMEOUT: "UNLOAD_ODOMETER_TIMEOUT",
+    STATUS_FORCED_PRELOAD_TIMEOUT: "FORCED_PRELOAD_TIMEOUT",
     STATUS_SLOT_EVENT: "SLOT_EVENT",
     STATUS_RUNOUT: "RUNOUT",
     STATUS_BUFFER_REFILL_STALLED: "BUFFER_REFILL_STALLED",
@@ -157,6 +218,20 @@ STATE_NAMES = {
     BOX_STATE_ERROR: "ERROR",
     BOX_STATE_TEST: "TEST",
 }
+
+
+def device_type_name(value):
+    return DEVICE_TYPE_NAMES.get(value)
+
+
+def dryer_mode_name(value):
+    return DRY_MODE_NAMES.get(value, "unknown")
+
+
+def dryer_fault_names(mask):
+    if not mask:
+        return ()
+    return tuple(name for bit, name in DRY_FAULT_NAMES if mask & bit)
 
 
 def status_name(value):
@@ -186,6 +261,10 @@ STATUS_TEXT = {
         "Filament didn't reach the hub",
         "The box fed for 7 seconds but the hub never detected filament. "
         "Check for a tangled spool or filament caught before the hub."),
+    STATUS_OTHER_SLOT_IN_HUB: (
+        "Another slot is in the hub",
+        "Another slot still has filament at the hub. Unload or clear it "
+        "before loading this slot."),
     STATUS_SLOT_EMPTY: (
         "Slot is empty",
         "The slot doesn't detect any filament."),
@@ -233,6 +312,9 @@ STATUS_TEXT = {
         "Retract timed out",
         "The box pulled back for 40 seconds but the filament never cleared "
         "the hub."),
+    STATUS_FORCED_PRELOAD_TIMEOUT: (
+        "RFID scan timed out",
+        "The box did not finish scanning the spool in time. Try again."),
     STATUS_RUNOUT: (
         "Spool ran out",
         "The box no longer detects filament in this slot. The spool is empty "
@@ -258,7 +340,8 @@ def status_text(value):
 
 
 # Shared buffer sensor bits: neither asserted is mid-travel; both is a fault.
-BUFFER_STATE_NAMES = {0: "middle", 1: "full", 2: "empty", 3: "fault"}
+BUFFER_FULL = 1
+BUFFER_STATE_NAMES = {0: "middle", BUFFER_FULL: "full", 2: "empty", 3: "fault"}
 
 
 def buffer_state_name(value):
@@ -317,12 +400,38 @@ class ScalarReply(Reply):
 
 
 @dataclass(frozen=True)
+class DryerZoneState:
+    temp_c: int
+    humidity_pct: int
+    fault_mask: int
+    exhaust_fan: bool
+
+
+@dataclass(frozen=True)
+class BoxDryerState:
+    ac_connected: bool
+    mcu_temp_c: int
+    left: DryerZoneState
+    right: DryerZoneState
+
+
+@dataclass(frozen=True)
+class DryerQueryReply(Reply):
+    side_mask: object
+    mode: object
+    target_temp_c: object
+    target_humidity_pct: object
+    minutes: object
+
+
+@dataclass(frozen=True)
 class BoxStateReply(Reply):
     temp_c: object
     humidity_pct: object
     box_state: object
     downstream_mask: object
     slot_events: object
+    dryer: object = None
 
 
 @dataclass(frozen=True)
@@ -340,6 +449,7 @@ class RfidRemainingReply(Reply):
 class AutoAddressReply:
     uniid: bytes
     mode: int
+    device_type: int = DEVICE_TYPE_CFS
 
 
 def _protocol_error(message, reply=None, context=None):
@@ -445,7 +555,7 @@ def _validate(
 def _command_reply(frame, address, command, statuses, context=None):
     return _validate(
         decode_reply(frame, address, command, context), statuses, (0,),
-        context,
+        context, COMMAND_STATUS_PAYLOAD_LENGTHS,
     )
 
 
@@ -483,9 +593,23 @@ def decode_unload_reply(frame, address, phase):
     )
 
 
+def _cfs2_summary_env(left, right):
+    """The hotter and the damper chamber, for the single temp/RH fields."""
+    healthy = [
+        zone for zone in (left, right)
+        if not (zone.fault_mask & DRY_FAULT_SENSOR)
+    ]
+    if not healthy:
+        return None, None
+    return (max(zone.temp_c for zone in healthy),
+            max(zone.humidity_pct for zone in healthy))
+
+
 def decode_box_state(frame, address):
     reply = decode_reply(frame, address, CMD_BOX_STATE)
     empty = (None, None, None, None)
+    status = reply.status
+    dryer = None
     if reply.status in WIRE_ERROR_STATUSES:
         if reply.payload:
             _protocol_error("wire-error box-state response has a payload", reply)
@@ -496,7 +620,7 @@ def decode_box_state(frame, address):
             _protocol_error("slot-event response has an unknown event code", reply)
         values = empty
         events = tuple(reply.payload)
-    elif len(reply.payload) == 6:
+    elif len(reply.payload) in (6, 13):
         state = reply.payload[3]
         if state not in range(6):
             _protocol_error("unknown box-state value", reply)
@@ -507,16 +631,61 @@ def decode_box_state(frame, address):
                 _protocol_error("print-state response has an invalid status", reply)
         elif state != BOX_STATE_ERROR and reply.status != STATUS_OK:
             _protocol_error("non-error box state has a nonzero status", reply)
-        values = (
-            struct.unpack("b", reply.payload[:1])[0],
-            reply.payload[1], state, reply.payload[4],
-        )
+        if len(reply.payload) == 13:
+            # CFS 2 puts MCU die temp in [0] and 0 in [1]; real chamber
+            # readings live in [7..8] (left) and [10..11] (right).
+            flags = reply.payload[6]
+            left_c, right_c = struct.unpack(
+                "bb", bytes((reply.payload[7], reply.payload[10])))
+            left = DryerZoneState(
+                left_c, reply.payload[8], reply.payload[9],
+                bool(flags & 0x04),
+            )
+            right = DryerZoneState(
+                right_c, reply.payload[11], reply.payload[12],
+                bool(flags & 0x08),
+            )
+            dryer = BoxDryerState(
+                bool(flags & 0x01),
+                struct.unpack("b", reply.payload[:1])[0],
+                left, right,
+            )
+            temp_c, humidity_pct = _cfs2_summary_env(left, right)
+            if state == BOX_STATE_ERROR and reply.status == STATUS_RUNOUT:
+                # A CFS 2 latches an error on runout but keeps feeding the
+                # tail, which a CFS 1 reports as printing.
+                state = BOX_STATE_PRINT
+            elif status == STATUS_FEED_TIMEOUT:
+                # Here only a failed buffer fill, which a CFS 1 reports so.
+                status = STATUS_BUFFER_NOT_FULL
+        else:
+            temp_c = struct.unpack("b", reply.payload[:1])[0]
+            humidity_pct = reply.payload[1]
+        values = (temp_c, humidity_pct, state, reply.payload[4])
         events = None
     else:
         _protocol_error("box-state payload has the wrong shape", reply)
     return BoxStateReply(
+        reply.address, reply.command, status, reply.payload, reply.raw,
+        *values, events, dryer,
+    )
+
+
+def decode_dry_query(frame, address):
+    reply = _validate(
+        decode_reply(frame, address, CMD_DRY_QUERY),
+        QUERY_STATUSES, (6,),
+    )
+    if reply.status != STATUS_OK:
+        return DryerQueryReply(
+            reply.address, reply.command, reply.status, reply.payload,
+            reply.raw, None, None, None, None, None,
+        )
+    side_mask, mode, target_temp, target_hum = reply.payload[:4]
+    minutes = (reply.payload[4] << 8) | reply.payload[5]
+    return DryerQueryReply(
         reply.address, reply.command, reply.status, reply.payload, reply.raw,
-        *values, events,
+        side_mask, mode, target_temp, target_hum, minutes,
     )
 
 
@@ -617,7 +786,7 @@ def decode_auto_reply(frame, command, expected_address, expected_uniid=None):
     if reply.status != STATUS_OK or len(reply.payload) != 14:
         _protocol_error("auto-address response has invalid outer status or shape", reply)
     device_type, mode = reply.payload[:2]
-    if device_type != 1:
+    if device_type not in CFS_DEVICE_TYPES:
         _protocol_error("auto-address response device type is not CFS", reply)
     if mode not in (MODE_APP, MODE_LOADER):
         _protocol_error("auto-address response mode is invalid", reply)
@@ -626,15 +795,17 @@ def decode_auto_reply(frame, command, expected_address, expected_uniid=None):
         _protocol_error("auto-address UniID is zero", reply)
     if expected_uniid is not None and uniid != _uniid(expected_uniid):
         _protocol_error("auto-address UniID does not match", reply)
-    return AutoAddressReply(uniid, mode)
+    return AutoAddressReply(uniid, mode, device_type)
 
 
 class BoxDriver:
     """Transport-backed, policy-free protocol client for one box."""
 
-    def __init__(self, serial, address, on_bad_crc=None):
+    def __init__(self, serial, address, on_bad_crc=None,
+                 device_type=DEVICE_TYPE_CFS):
         self.serial = serial
         self.address = _box_address(address)
+        self.device_type = device_type
         # Called with the address for every reply rejecting a corrupted frame.
         self.on_bad_crc = on_bad_crc
 
@@ -664,10 +835,14 @@ class BoxDriver:
     @contextmanager
     def load_session(self):
         with self.serial.request_session() as transport:
-            yield BoxDriver(transport, self.address, self.on_bad_crc)
+            yield BoxDriver(
+                transport, self.address, self.on_bad_crc, self.device_type)
 
-    def unload_buffer(self, timeout=DEFAULT_TIMEOUT):
-        frame = self._exchange(CMD_UNLOAD, (0, 0), timeout)
+    def unload_buffer(self, slot, timeout=DEFAULT_TIMEOUT):
+        # A CFS 2 needs the slot. A CFS 1 always gets 0, every occupied lane.
+        mask = (_slot_mask(slot) if self.device_type == DEVICE_TYPE_CFS2
+                else 0)
+        frame = self._exchange(CMD_UNLOAD, (mask, 0), timeout)
         return None if not frame else decode_unload_reply(
             frame, self.address, 0)
 
@@ -766,11 +941,52 @@ class BoxDriver:
         if not frame:
             return None
         return _command_reply(
-            frame, self.address, CMD_RFID_CONTROL, RFID_FORCE_STATUSES)
+            frame, self.address, CMD_RFID_CONTROL,
+            CFS2_RFID_FORCE_STATUSES if self.device_type == DEVICE_TYPE_CFS2
+            else RFID_FORCE_STATUSES)
+
+    def set_preload_hold(self, hold, timeout=DEFAULT_TIMEOUT):
+        """CFS 2: keep inserted spools queued instead of preloading them."""
+        frame = self._exchange(CMD_PRELOAD_HOLD, (int(hold),), timeout)
+        if not frame:
+            return None
+        return _command_reply(
+            frame, self.address, CMD_PRELOAD_HOLD, QUERY_STATUSES)
+
+    def query_version(self, timeout=DEFAULT_TIMEOUT):
+        """CFS 2 firmware version, such as "236"; a serial number follows it."""
+        frame = self._exchange(CMD_VERSION, (), timeout)
+        if not frame:
+            return None
+        reply = _validate(
+            decode_reply(frame, self.address, CMD_VERSION),
+            QUERY_STATUSES, range(3, 201))
+        value = (reply.payload[:3].decode("ascii", "replace")
+                 if reply.status == STATUS_OK else None)
+        return ScalarReply(
+            reply.address, reply.command, reply.status, reply.payload,
+            reply.raw, value)
+
+    def set_dry_mode(
+            self, side_mask, mode, temp_c=0, humidity_pct=0, minutes=0,
+            timeout=DEFAULT_TIMEOUT):
+        payload = (side_mask, mode, temp_c, humidity_pct) + divmod(minutes, 256)
+        frame = self._exchange(CMD_DRY_SET, payload, timeout)
+        if not frame:
+            return None
+        return _command_reply(frame, self.address, CMD_DRY_SET, QUERY_STATUSES)
+
+    def query_dry_mode(self, side_mask, timeout=DEFAULT_TIMEOUT):
+        frame = self._exchange(CMD_DRY_QUERY, (side_mask,), timeout)
+        return None if not frame else decode_dry_query(frame, self.address)
 
 
 AUTO_DISCOVER_TIMEOUT = 1.1
 AUTO_QUERY_TIMEOUT = 0.1
+AUTO_ASSIGN_TIMEOUT = 0.5
+# A CFS 2 stops listening for up to a second before it answers each discovery,
+# and may have two to answer first.
+CFS2_ASSIGN_TIMEOUT = 2.2
 
 
 class AutoAddressClient:
@@ -797,11 +1013,13 @@ class AutoAddressClient:
         return None if not frame else decode_auto_reply(
             frame, AUTO_QUERY, address)
 
-    def assign(self, uniid, address, timeout=0.5):
+    def assign(self, uniid, address, device_type):
         address = _box_address(address)
         uniid = _uniid(uniid)
         frame = self._exchange(
-            BROADCAST_ADDRESS, AUTO_ASSIGN, (address,) + tuple(uniid), timeout)
+            BROADCAST_ADDRESS, AUTO_ASSIGN, (address,) + tuple(uniid),
+            CFS2_ASSIGN_TIMEOUT if device_type == DEVICE_TYPE_CFS2
+            else AUTO_ASSIGN_TIMEOUT)
         return None if not frame else decode_auto_reply(
             frame, AUTO_ASSIGN, address, expected_uniid=uniid)
 
