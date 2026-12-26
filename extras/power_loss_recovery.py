@@ -237,6 +237,7 @@ class AtomicSnapshotStore:
         dynamic_mesh = snapshot.pop("mesh")
         dynamic_cfs = dict(snapshot.pop("cfs"))
         current_object = snapshot.pop("current_object")
+        excluded_objects = snapshot.pop("excluded_objects", ())
         snapshot.update({
             "session_id": context["session_id"],
             "file": dict(context["file"], position=position),
@@ -250,7 +251,8 @@ class AtomicSnapshotStore:
         snapshot["cfs"] = dict(dynamic_cfs, change=change)
         exclude = context["exclude"]
         snapshot["exclude"] = None if exclude is None else {
-            "objects": exclude["objects"], "current": current_object}
+            "objects": exclude["objects"], "current": current_object,
+            "excluded": excluded_objects}
         return snapshot
 
     def _inflate(self, record):
@@ -861,15 +863,13 @@ class PowerLossRecovery:
         self.motion_queuing = None
         self.z_align = None
         self.motion_mcus = ()
-        self.proxy = None
+        self.proxy = self.notice_timer = None
         self.enabled = False
         self.disabled_reason = "printer not ready"
         self.recovering = False
         self.printing = False
         self.started = False
-        self.fresh_start = False
         self.recovery_start = False
-        self.recovered = False
         self.inhibited = False
         self.session = 0
         self.session_id = self.session_file = self.session_identity = None
@@ -933,7 +933,7 @@ class PowerLossRecovery:
             self.reactor.register_timer(
                 self._checkpoint_timer,
                 self.reactor.monotonic() + TIMER_INTERVAL)
-            self.reactor.register_timer(
+            self.notice_timer = self.reactor.register_timer(
                 self._recovery_notice_timer,
                 self.reactor.monotonic() + TIMER_INTERVAL)
             self.enabled = True
@@ -944,6 +944,8 @@ class PowerLossRecovery:
 
     def _recovery_notice_timer(self, eventtime):
         try:
+            if self.store.status()["write_pending"]:
+                return eventtime + TIMER_INTERVAL
             if self.store.recovery_point() is None:
                 return self.reactor.NEVER
             if len(self.gcode.output_callbacks) <= self.startup_output_handlers:
@@ -995,12 +997,15 @@ class PowerLossRecovery:
         self.candidate_due = False
         self.candidates.clear()
         self.safe_candidate = self.completion = None
+        if self.started:
+            # The print goes on, so its checkpoint would fall behind the part.
+            self.store.discard()
         _klog('disabled after %s', reason, level=logging.error)
 
     def _reset_session(self, discard=False):
         self.session += 1
-        self.printing = self.started = self.fresh_start = False
-        self.recovery_start = self.recovered = self.inhibited = False
+        self.printing = self.started = False
+        self.recovery_start = self.inhibited = False
         self.session_id = self.session_file = self.session_identity = None
         self.max_print_z = self.pending_box = self.print_e = None
         self.candidate_due = False
@@ -1020,7 +1025,6 @@ class PowerLossRecovery:
             return
         discard = self.started
         self._reset_session(discard=discard)
-        self.fresh_start = True
         self._start_loaded_session()
 
     @_passive
@@ -1030,10 +1034,9 @@ class PowerLossRecovery:
 
     @_passive
     def _handle_print_start(self):
-        if self.fresh_start and not self.recovery_start:
+        if not self.started and not self.recovery_start:
             self.store.discard()
             self._close_recovery_prompt()
-            self.fresh_start = False
         self.printing = self.started = True
         self.candidate_due = True
         if self.session_file is None:
@@ -1047,7 +1050,6 @@ class PowerLossRecovery:
                 self.printing = False
                 self.v_sd.must_pause_work = True
                 raise
-            self.recovered = True
             self.recovery_start = False
 
     def _handle_print_pause(self):
@@ -1056,8 +1058,14 @@ class PowerLossRecovery:
 
     @_passive
     def _handle_print_error(self):
-        if not self.recovering:
-            self._reset_session(discard=not self.recovered)
+        if self.recovering:
+            return
+        self._handle_power_signal()
+        self._reset_session()
+        # After a shutdown the notice waits for the restart.
+        if self.enabled and not self.printer.is_shutdown():
+            self.reactor.update_timer(
+                self.notice_timer, self.reactor.monotonic() + TIMER_INTERVAL)
 
     @_passive
     def _handle_print_cancel(self):
@@ -1085,7 +1093,6 @@ class PowerLossRecovery:
         path = self.v_sd.file_path()
         if not path:
             return
-        path = os.path.realpath(path)
         identity = self._file_identity(path)
         fans = self._read_fans()
         self.session_file = path
@@ -1156,12 +1163,19 @@ class PowerLossRecovery:
         e = float(self.gcode_move.last_position[3])
         extruded = self.print_e is not None and e > self.print_e
         self.print_e = e
+        exclude = self._exclude()
+        if exclude is not None and exclude.next_transform and (
+                exclude.in_excluded_region or exclude.extruder_adj
+                or any(exclude._get_extrusion_offsets(4)[:3])):
+            # Dropped moves leave the toolhead behind this position, until the
+            # next moves after the excluded object catch it up.
+            return
         if extruded and (self.max_print_z is None or z > self.max_print_z):
             self.max_print_z = z
             if self._clearance(z, self._bottom()) is None:
                 self._inhibit("printed Z exceeds recovery clearance")
                 return
-        if self._tuning_active() or self._exclude_active():
+        if self._tuning_active():
             self._inhibit("unsupported move transform")
             return
         if not self._homed(now):
@@ -1247,8 +1261,7 @@ class PowerLossRecovery:
         available, last_error = self.store.is_available()
         if not available:
             raise IOError(last_error or "storage unavailable")
-        if self.session_file is not None and (
-                self._tuning_active() or self._exclude_active()):
+        if self.session_file is not None and self._tuning_active():
             self._inhibit("unsupported move transform")
         if self.completion is not None and self._mature(self.completion, eventtime):
             self.store.discard()
@@ -1355,21 +1368,14 @@ class PowerLossRecovery:
         obj = self._exclude()
         return obj is not None and bool(obj.excluded_objects)
 
-    def _capture_exclude(self):
-        obj = self._exclude()
-        if obj is None:
-            return None
-        return {"objects": obj.objects,
-                "current": obj.current_object}
-
     def _restore_exclude(self, state):
         obj = self._exclude()
         if obj is None or state is None:
             return
-        obj.objects = copy.deepcopy(state["objects"])
+        obj.objects = state["objects"]
         obj.current_object = state["current"]
-        obj.excluded_objects = []
-        obj.in_excluded_region = False
+        for name in state["excluded"]:
+            obj._exclude_object(name)
 
     # Box state -------------------------------------------------------
 
@@ -1382,8 +1388,7 @@ class PowerLossRecovery:
                 "static": {"total_layer": self.print_stats.info_total_layer},
                 "signature": (self.print_stats.info_total_layer,),
             }
-        if (box.operation_depth or box.runout_active
-                or box.change_engine.pending is not None):
+        if box.operation_depth or box.change_engine.pending is not None:
             return None
         slot = box.last_loaded_slot
         if box.is_physical_slot(slot):
@@ -1452,10 +1457,10 @@ class PowerLossRecovery:
                 "params": mesh.get_mesh_params(),
                 "matrix": mesh.get_probed_matrix(),
             }
+        path = os.path.relpath(self.session_file, self.v_sd.sdcard_dirname)
         return {
             "session_id": self.session_id,
-            "file": {"path": self._relative_path(self.session_file),
-                     "identity": self.session_identity},
+            "file": {"path": path, "identity": self.session_identity},
             "exclude": (None if sources["objects"] is None else
                         {"objects": sources["objects"]}),
             "mesh": mesh_state,
@@ -1475,6 +1480,9 @@ class PowerLossRecovery:
             "cfs": sources["box"]["dynamic"],
             "current_object": (
                 None if exclude is None else exclude.current_object),
+            # Names only: encoding every object's polygon here is too slow.
+            "excluded_objects": (
+                [] if exclude is None else exclude.excluded_objects),
         }
 
     def _capture_state(self, position, eventtime, context_state, frame):
@@ -1525,14 +1533,8 @@ class PowerLossRecovery:
             "arc_plane": 0 if arcs is None else int(arcs.plane),
             "cfs": context_state["cfs"],
             "current_object": context_state["current_object"],
+            "excluded_objects": context_state["excluded_objects"],
         }
-
-    def _relative_path(self, path):
-        root = os.path.realpath(self.v_sd.sdcard_dirname)
-        relative = os.path.relpath(os.path.realpath(path), root)
-        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
-            raise ValueError("G-code path is outside Virtual SD")
-        return relative
 
     @staticmethod
     def _file_identity(path):
@@ -1599,7 +1601,6 @@ class PowerLossRecovery:
                 gcmd, snapshot["file"]["path"], check_subdirs=True)
             loaded = True
             self._stage_box_state(snapshot["cfs"])
-            self._restore_exclude(snapshot.get("exclude"))
             position = snapshot["file"]["position"]
             self.v_sd.file_position = self.v_sd.next_file_position = position
             self.session += 1
@@ -1610,11 +1611,13 @@ class PowerLossRecovery:
             self.candidates.clear()
             self.safe_candidate = self.completion = None
             self.last_candidate_time = self.last_submit_time = -1.0e30
-            self.fresh_start = self.inhibited = False
+            self.inhibited = False
             if self.proxy is not None:
                 self.proxy.reset_failure()
             self._restore_machine(gcmd, snapshot)
             self._verify_boundary(snapshot, path)
+            # Last, so an excluded object can't drop the recovery moves.
+            self._restore_exclude(snapshot["exclude"])
             self.recovery_start = True
             self.v_sd.do_resume()
             self._close_recovery_prompt()
@@ -1639,15 +1642,12 @@ class PowerLossRecovery:
         return state
 
     def _validate_snapshot(self, snapshot):
-        if self._tuning_active() or self._exclude_active():
+        if self._tuning_active():
             raise ValueError("unsupported move transform is active")
         if not isinstance(snapshot.get("session_id"), str):
             raise ValueError("invalid session identity")
         state = snapshot["file"]
-        root = os.path.realpath(self.v_sd.sdcard_dirname)
-        path = os.path.realpath(os.path.join(root, state["path"]))
-        if os.path.commonpath((root, path)) != root or path == root:
-            raise ValueError("snapshot path escapes Virtual SD")
+        path = os.path.join(self.v_sd.sdcard_dirname, state["path"])
         identity = self._file_identity(path)
         if identity != state["identity"]:
             raise ValueError("G-code file changed")
@@ -1680,9 +1680,13 @@ class PowerLossRecovery:
         heaters, fans, state = (
             snapshot["heaters"], snapshot["fans"], snapshot["gcode"])
         saved = [float(value) for value in state["last_position"][:3]]
+        # After a print error, queued moves may still be running, and the MCU
+        # Z alignment would start on top of them.
+        self.toolhead.wait_moves()
         self._clear_references()
         for command in (
-            "M220 S100", "M107", "SET_FAN_SPEED FAN=aux_fans SPEED=0",
+            # Also ends a Keep Heated timer the failed print left running.
+            "_RESET_PRINT_STATE", "SET_FAN_SPEED FAN=aux_fans SPEED=0",
             "SET_TEMPERATURE_FAN_MANUAL_SPEED"
             " TEMPERATURE_FAN=chamber_exhaust_fans SPEED=0",
             "M140 S%.3f" % heaters["heater_bed"],
@@ -1766,6 +1770,9 @@ class PowerLossRecovery:
             prepared = engine.prime_for_power_loss_recovery(
                 gcmd, target, temperature)
         engine.wait_for_power_loss_recovery_temperature(temperature)
+        if not box.filament_detected():
+            raise ValueError(
+                "the filament ran out while priming; load more and try again")
         return prepared
 
     def _clear_references(self):

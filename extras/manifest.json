@@ -77,8 +77,8 @@
       "size": 147218
     },
     "power_loss_recovery.py": {
-      "sha256": "b9691d8b7dcd16fe547073af9d78f8f0304dd7a3d26c8d845388ccb25310dba4",
-      "size": 77436
+      "sha256": "b4a5f1757ce0a530420f2ba237e8dacadffa42001a5d40619cd8c180183a73ac",
+      "size": 78075
     },
     "print_control.py": {
       "sha256": "ad4aed6e1c2227c09053a40f9a4c4fdbc35309efe49fa22594814db749697d77",
@@ -109,8 +109,8 @@
       "size": 7088
     },
     "z_align.py": {
-      "sha256": "4a8b6ba8045a1e8c5c379ba4b1e66d7c2c0fca891137572d87d0312d6dfb20de",
-      "size": 39492
+      "sha256": "782860dc0d8b23d304157e2d18657a504d89118f2555db6744c5b44886d89b4f",
+      "size": 39303
     }
   },
   "format": "k2-extras-sha256-v1",

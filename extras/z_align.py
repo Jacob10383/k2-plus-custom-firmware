@@ -656,9 +656,6 @@ class ZAlign:
                 raise ValueError('non-finite Z position')
             if min(values) < z_min or max(values) > z_max:
                 raise ValueError('Z position outside configured range')
-            if max(values) - min(values) > (
-                    MAX_TILT_BIAS + max(s.get_step_dist() for s in steppers)):
-                raise ValueError('Z differential exceeds limit')
             return values
         except Exception as err:
             raise self.printer.command_error(
