@@ -618,6 +618,9 @@ class Box:
         self.cut_accel = config.getfloat("cut_accel", 7500.0, above=0.0)
         self.cut_strokes = config.getint(
             "cut_strokes", 1, minval=1, maxval=5)
+        # 0 waits at pre_cut_pos_x instead.
+        self.cut_release_offset = config.getfloat(
+            "cut_release_offset", 0.0, minval=0.0)
         self.retract_velocity = config.getfloat(
             "retract_velocity", 3000.0, above=0.0)
         self.external_feed_velocity = config.getfloat(
@@ -3097,21 +3100,30 @@ class Box:
             raise BoxError("Cut sensor is not in standby")
 
         self._info(self.gcode, "Cutting filament")
+        release_x = self.pre_cut_x
+        if self.cut_release_offset:
+            release_x = self.cut_x + self.cut_release_offset
         returned = False
         for attempt in range(3):
             if attempt:
                 self._info(self.gcode, "Cut retry %d/3" % (attempt + 1))
             for stroke in range(1, self.cut_strokes + 1):
                 zone.service_move(x=self.cut_x, velocity=self.cut_velocity)
-                if stroke == self.cut_strokes:
+                last = stroke == self.cut_strokes
+                if last:
                     toolhead.wait_moves()  # only the last press is held
                 zone.service_move(
-                    x=self.pre_cut_x, velocity=self.travel_velocity)
+                    x=release_x if last else self.pre_cut_x,
+                    velocity=self.travel_velocity)
             toolhead.wait_moves()
-            if self._wait_cut_return(1.0):
-                returned = True
             self._cut_extruder_jog(
                 toolhead, -CUT_POST_RETRACT_MM, self.retract_velocity)
+            if self._wait_cut_return(1.0):
+                returned = True
+            if self.cut_release_offset:
+                zone.service_move(
+                    x=self.pre_cut_x, velocity=self.travel_velocity)
+                toolhead.wait_moves()
             if self._wait_cut_return(CUT_RETURN_WAIT):
                 returned = True
                 break

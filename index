@@ -4,15 +4,15 @@
     "size": 73000
   },
   "extras": {
-    "manifest_sha256": "5db4651a22d15976733208a43b43498d75b4c3475acab7d976ec93717e1cfdeb",
+    "manifest_sha256": "94984d248307c214a0e5e5cfc62f2fdf40298fbfe3407ecd5866fcc9cea24a55",
     "manifest_size": 3922
   },
   "format": "k2-release-index-v1",
   "kernel": {
-    "sha256": "aa84bae30a21035a18f39fb1f86ffafba3f49212433f89f654e00349dc70bdca",
+    "sha256": "65cfd4b8c736eb6603405292911704e63d65a53c5a1eb8cda03f61662a25d824",
     "size": 16777216
   },
-  "release_date": "2026.12.26",
+  "release_date": "2026.12.27",
   "rootfs": {
     "sha256": "15fffb33fda476ec3388602dda2db99f35f6ecb80d006b39bff2e414c584dc85",
     "size": 105934848
