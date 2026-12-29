@@ -131,6 +131,7 @@ cut_pos_y: 200.0            # Y position used for the cut sequence
 cut_velocity: 30000.0       # Cut move feedrate, mm/min
 cut_accel: 6000.0           # Toolhead accel for cutter strokes, mm/s2
 cut_strokes: 1              # Cutter presses per cut, 1-5
+cut_release_offset: 0       # Wait this far (mm) from cut_pos_x for the blade to release. 0 = off
 pre_cut_cal_pos_x: -5.0     # Starting X position for cut-position calibration
 check_cut_pos_x_max: -5.5   # Highest accepted X hit during cutter check/calibration; K2 Pro: -6.5
 check_cut_pos_x_min: -9.5   # Lowest accepted X hit during cutter check/calibration; K2 Pro: -10
@@ -408,8 +409,9 @@ min_update_delta: 0.05                # Ignore smaller speed changes during dela
 
 ## LED Idle Manager
 
-Keeps LEDs on during printing or after user activity, then turns them off after
-an idle timeout.
+Keeps LEDs on while printing or paused and after user activity, then turns them
+off after an idle timeout. `SET_LED_IDLE_MANAGER TIMEOUT=<seconds>` also changes
+the timeout.
 
 ```ini
 [led_idle_manager]

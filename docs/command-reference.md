@@ -109,7 +109,7 @@ individual tension modules directly.
 | --- | --- |
 | `SERIAL_STATUS` | Reports shared RS-485 transport counters and errors. |
 | `FAN_FEEDBACK_STATUS` | Reports live fan tachometer feedback. |
-| `SET_LED_IDLE_MANAGER [ENABLE=0\|1]` | Enables or disables automatic LED idle control for this session. |
+| `SET_LED_IDLE_MANAGER [TIMEOUT=<seconds>] [ENABLE=0\|1]` | Sets how long the LEDs stay on when idle, or turns the idle timer on or off. Saved across restarts. |
 | `LED_IDLE_MANAGER_ON` | Enables LED idle control for this session. |
 | `LED_IDLE_MANAGER_OFF` | Disables LED idle control for this session. |
 | `LED_IDLE_MANAGER_STATUS` | Reports LED idle-manager state. |
