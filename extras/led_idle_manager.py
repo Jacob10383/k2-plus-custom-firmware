@@ -3,13 +3,14 @@
 #
 # LED auto-off manager based on user activity and print state.
 #
-# Keeps LED on while printing, otherwise turns it off after a timeout
-# from last user-originated command activity.
+# Keeps LED on while printing or paused, otherwise turns it off after a
+# timeout from last user-originated command activity.
 
 import logging
 
 TIMER_INTERVAL = 1.0
 VALUE_EPSILON = 0.000001
+PREFERENCES_SECTION = "led_idle_manager"
 
 
 def _klog(msg, *args, level=logging.info):
@@ -27,7 +28,7 @@ class LedIdleManager:
         self._webhook_script_patched = False
 
         self.pin = config.get("pin", "LED")
-        self.timeout = config.getfloat("timeout", 300.0, above=0.0)
+        self.config_timeout = config.getfloat("timeout", 300.0, above=0.0)
         self.on_value = config.getfloat("on_value", 1.0, minval=0.0, maxval=1.0)
         self.off_value = config.getfloat("off_value", 0.0, minval=0.0, maxval=1.0)
 
@@ -40,8 +41,14 @@ class LedIdleManager:
         self.activity_suppressed_until = 0.0
         self.led_is_on = None
         self.last_user_brightness = self.on_value
-        self.enabled = True
         self.manually_off = False
+
+        self.timeout = self.config_timeout
+        self.saved_enabled = True
+        # Set by LED_IDLE_MANAGER_ON/OFF, never saved.
+        self.session_enabled = None
+        self.preferences = self.printer.load_object(config, "preferences")
+        self._load_preferences()
 
         self.timer = self.reactor.register_timer(
             self._timer_event, self.reactor.NEVER
@@ -72,6 +79,34 @@ class LedIdleManager:
         self.printer.register_event_handler(
             "gcode:user_activity", self._handle_user_activity
         )
+
+    @property
+    def enabled(self):
+        if self.session_enabled is not None:
+            return self.session_enabled
+        return self.saved_enabled
+
+    def _load_preferences(self):
+        saved = self.preferences.get(PREFERENCES_SECTION)
+        # A timeout edited in the config since the save wins.
+        if saved.get("config_timeout") != self.config_timeout:
+            if "config_timeout" in saved:
+                try:
+                    self._save_preferences()
+                except self.printer.command_error as exc:
+                    _klog("%s", exc, level=logging.warning)
+            return
+        timeout = saved.get("timeout")
+        if (isinstance(timeout, (int, float)) and not isinstance(timeout, bool)
+                and 0.0 < timeout < float("inf")):
+            self.timeout = float(timeout)
+        if isinstance(saved.get("enabled"), bool):
+            self.saved_enabled = saved["enabled"]
+
+    def _save_preferences(self):
+        self.preferences.update(
+            PREFERENCES_SECTION, enabled=self.saved_enabled,
+            timeout=self.timeout, config_timeout=self.config_timeout)
 
     def _parse_ignore_commands(self, raw):
         commands = set()
@@ -112,7 +147,7 @@ class LedIdleManager:
     def _handle_ready(self):
         self._install_webhook_activity_hook()
         self.print_stats = self.printer.lookup_object("print_stats", None)
-        self._set_enabled(self.enabled, refresh_activity=True)
+        self._apply_enabled()
 
     def _extract_webhook_activity(self, script):
         for line in script.split("\n"):
@@ -195,13 +230,10 @@ class LedIdleManager:
             self._set_led(True)
         self.reactor.update_timer(self.timer, self.reactor.NOW + 0.05)
 
-    def _set_enabled(self, enabled, refresh_activity=False):
-        self.enabled = bool(enabled)
-        if refresh_activity:
-            self.last_user_activity = self.reactor.monotonic()
+    def _apply_enabled(self):
+        self.last_user_activity = self.reactor.monotonic()
         if self.enabled:
             self.manually_off = False
-            self.last_user_activity = self.reactor.monotonic()
             self._refresh_brightness_from_led()
             if not self._is_printing():
                 self._set_led(True)
@@ -218,6 +250,9 @@ class LedIdleManager:
 
     def _is_printing(self):
         return self._get_print_state() == "printing"
+
+    def _is_job_active(self):
+        return self._get_print_state() in ("printing", "paused")
 
     def _get_led_value(self, eventtime):
         if self.output_pin is None:
@@ -271,10 +306,7 @@ class LedIdleManager:
         if not self.enabled:
             return self.reactor.NEVER
 
-        print_state = self._get_print_state()
-        printing = print_state == "printing"
-
-        if printing:
+        if self._is_job_active():
             self.last_user_activity = eventtime
             if self.manually_off:
                 self._set_led(False)
@@ -289,23 +321,40 @@ class LedIdleManager:
             self._set_led(True)
         return eventtime + TIMER_INTERVAL
 
-    cmd_SET_LED_IDLE_MANAGER_help = "Enable/disable LED idle manager for this Klipper session"
+    cmd_SET_LED_IDLE_MANAGER_help = "Set and save the LED idle timeout, or turn it on or off"
 
     def cmd_SET_LED_IDLE_MANAGER(self, gcmd):
-        enabled = bool(gcmd.get_int("ENABLE", 1, minval=0, maxval=1))
-        self._set_enabled(enabled)
-        gcmd.respond_info("led_idle_manager: ENABLE=%d (session only)" % (1 if self.enabled else 0))
+        timeout = gcmd.get_float("TIMEOUT", None, above=0.0)
+        enable = gcmd.get_int(
+            "ENABLE", 1 if timeout is None else None, minval=0, maxval=1)
+        was_enabled = self.enabled
+        if timeout is not None:
+            self.timeout = timeout
+        # TIMEOUT alone keeps LED_IDLE_MANAGER_OFF: a screen may be holding
+        # the light.
+        self.saved_enabled = enable is None or bool(enable)
+        if enable is not None and self.session_enabled != self.saved_enabled:
+            self.session_enabled = None
+        if enable is None and was_enabled:
+            self.last_user_activity = self.reactor.monotonic()
+        else:
+            self._apply_enabled()
+        self._save_preferences()
+        gcmd.respond_info("led_idle_manager: saved ENABLE=%d TIMEOUT=%g" % (
+            self.saved_enabled, self.timeout))
 
     cmd_LED_IDLE_MANAGER_OFF_help = "Disable LED idle manager for this Klipper session"
 
     def cmd_LED_IDLE_MANAGER_OFF(self, gcmd):
-        self._set_enabled(False)
+        self.session_enabled = False
+        self._apply_enabled()
         gcmd.respond_info("led_idle_manager: disabled for this session")
 
     cmd_LED_IDLE_MANAGER_ON_help = "Enable LED idle manager for this Klipper session"
 
     def cmd_LED_IDLE_MANAGER_ON(self, gcmd):
-        self._set_enabled(True)
+        self.session_enabled = True
+        self._apply_enabled()
         gcmd.respond_info("led_idle_manager: enabled for this session")
 
     cmd_LED_IDLE_MANAGER_STATUS_help = "Show LED idle manager runtime status"
@@ -338,8 +387,7 @@ class LedIdleManager:
         self.last_user_activity = prev_activity
 
     def get_status(self, eventtime):
-        printing = self._is_printing()
-        if printing:
+        if self._is_job_active():
             idle_for = 0.0
             seconds_to_off = None
         else:
@@ -355,7 +403,7 @@ class LedIdleManager:
         )
         return {
             "enabled": self.enabled,
-            "printing": printing,
+            "printing": self._is_printing(),
             "timeout": self.timeout,
             "idle_for": idle_for,
             "seconds_to_off": seconds_to_off,

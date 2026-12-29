@@ -57,8 +57,8 @@
       "size": 3698
     },
     "led_idle_manager.py": {
-      "sha256": "6591ed4d449cdb90a9c18fdfcea8c48cd98597bb87aa649362f38fbfeaafe3a4",
-      "size": 13726
+      "sha256": "012aef05e0c6bb2f48eecdc3dee43aabd48f7a0205df10c3895e3e9738736870",
+      "size": 15683
     },
     "line_purge.py": {
       "sha256": "c27f2eb252d4c2b4c14d15f2d74a9107cf7df10d265dac41e74cf0795926f4ef",
@@ -79,6 +79,10 @@
     "power_loss_recovery.py": {
       "sha256": "b4a5f1757ce0a530420f2ba237e8dacadffa42001a5d40619cd8c180183a73ac",
       "size": 78075
+    },
+    "preferences.py": {
+      "sha256": "74d0cb435b492763bda1c6d69b08604c7be3ee5c75c66cce1f0629d2127b18fd",
+      "size": 1689
     },
     "print_control.py": {
       "sha256": "ad4aed6e1c2227c09053a40f9a4c4fdbc35309efe49fa22594814db749697d77",
