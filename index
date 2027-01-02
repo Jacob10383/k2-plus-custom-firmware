@@ -12,7 +12,7 @@
     "sha256": "e6ce8e6eba0945ea462843713fdd7c2cb46af814a1393d74587f12cea9660231",
     "size": 16777216
   },
-  "release_date": "2026.12.30",
+  "release_date": "2027.01.02",
   "rootfs": {
     "sha256": "a511bd6a38204c1be263b2e291e74dc42b4057c5e977ad0b3c3dde99f530734c",
     "size": 105934848

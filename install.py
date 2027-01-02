@@ -39,14 +39,14 @@ RELEASE_FILES = {
     "kernel.img": "kernel",
     "swap": "swap utility",
 }
-HELIX_VERSION = "v1.1.5"
+HELIX_VERSION = "v1.1.7"
 HELIX_ARCHIVE = "helixscreen-k2.zip"
 HELIX_URL = (
     "https://github.com/prestonbrown/helixscreen/releases/download/"
     f"{HELIX_VERSION}/{HELIX_ARCHIVE}"
 )
-HELIX_SHA256 = "c4baf23912ea8b94eaa9b3c1107225d49a314ff6962fad4f943aef0b0bfdbaad"
-HELIX_SIZE = 39795894
+HELIX_SHA256 = "e6e1a4a85e7fde5cf0b6ee88317ea88ddcb08eeb454276a3e87b9afda9fe07be"
+HELIX_SIZE = 40016142
 
 RV_DATA_DEV = "/dev/mmcblk0p13"
 KERNEL_SLOT_SIZE = 16 * 1024 * 1024
